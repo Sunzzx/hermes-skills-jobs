@@ -2444,7 +2444,7 @@
     "type": "skill+tool",
     "description": "Pre-flight GitHub issue vetting (star threshold, duplicate PR guard, AI_POLICY/CONTRIBUTING classification) and verified ENGINEERING_BACKLOG.json / ENGINEERING_TRACKER.md lifecycle management.",
     "cli": "oss-pr-autopilot",
-    "evolved_at": "2026-12-01T17:49:00+05:30",
+    "evolved_at": "2026-12-01T18:54:43.444349",
     "tags": [
       "OpenSource",
       "GitHub",

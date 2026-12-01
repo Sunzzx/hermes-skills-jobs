@@ -1222,3 +1222,8 @@ options:
 - **Title**: Speculative Decoding Logit Acceptance & Rejection Engine
 - **Category**: inference
 - **Description**: Draft-target verification engine for speculative sampling in autoregressive LLMs, implementing unbiased token acceptance/rejection and distribution recovery.
+
+### [2026-12-01 18:54:43] - Evolved `oss-pr-autopilot`
+- **Title**: Policy-Aware Open-Source PR Autopilot & Accountability CLI
+- **Category**: software-development
+- **Description**: Pre-flight GitHub issue vetting (star threshold, duplicate PR guard, AI_POLICY/CONTRIBUTING classification) and verified ENGINEERING_BACKLOG.json / ENGINEERING_TRACKER.md lifecycle management.

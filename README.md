@@ -1,14 +1,14 @@
 # ⚡ Hermes Autonomous Evolution Engine: Skills & Jobs
 
 [![Hermes Evolution](https://img.shields.io/badge/Evolution-Hourly-blueviolet.svg)](#)
-[![Total Capabilities](https://img.shields.io/badge/Capabilities-141-success.svg)](#)
+[![Total Capabilities](https://img.shields.io/badge/Capabilities-142-success.svg)](#)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Autonomous, continuous hourly evolution system for **Hermes**. Every single hour, Hermes invents, builds, tests, installs, and commits a new production-grade skill, automated job, or system tool designed to maximize operator leverage, developer speed, and AI capabilities.
 
 ---
 
-## 🚀 Live Capability Registry (141 Evolved Skills & Jobs)
+## 🚀 Live Capability Registry (142 Evolved Skills & Jobs)
 
 | Skill / Job | Category | Global CLI | Description | Focus Tags |
 | :--- | :--- | :--- | :--- | :--- |
@@ -153,6 +153,7 @@ Autonomous, continuous hourly evolution system for **Hermes**. Every single hour
 | **XOR + Binary Fuse Filter Membership Oracle (Graf & Lemire SEA 2020 / 2022)** | `systems` | `xor-filter-fuse-membership` | Static approximate set membership: classic + blocked Bloom baselines, XOR filters via 3-uniform hypergraph peeling (~1.23n fingerprints), Binary Fuse layered windows with adaptive peel, 8/16-bit FPR ledgers, bits/key theory, and query microbench — pure-Python companion to S3-FIFO/LSM bloom paths (arXiv:1912.08258). | `Filters` `XORFilter` `BinaryFuse` |
 | **KLL + T-Digest + DDSketch Streaming Quantile Oracle (Karnin 2016 / Dunning 2019 / Masson 2019 / GK 2001)** | `systems` | `kll-tdigest-ddsketch-quantiles` | One-pass quantile/CDF sketches: KLL hierarchical compactors, T-Digest centroids, DDSketch relative-error γ-buckets, Greenwald–Khanna ε-summaries; mergeable shards, multi-law benches, theory ledgers (FOCS 2016 / VLDB 2019 / SIGMOD 2001). | `Quantiles` `KLL` `TDigest` |
 | **Speculative Decoding Logit Acceptance & Rejection Engine** | `inference` | `spec-verify` | Draft-target verification engine for speculative sampling in autoregressive LLMs, implementing unbiased token acceptance/rejection and distribution recovery. | `SpeculativeDecoding` `LLMInference` `LogitVerification` |
+| **Policy-Aware Open-Source PR Autopilot & Accountability CLI** | `software-development` | `oss-pr-autopilot` | Pre-flight GitHub issue vetting (star threshold, duplicate PR guard, AI_POLICY/CONTRIBUTING classification) and verified ENGINEERING_BACKLOG.json / ENGINEERING_TRACKER.md lifecycle management. | `OpenSource` `GitHub` `PullRequests` |
 
 ---
 
@@ -183,4 +184,4 @@ research-radar
 
 ---
 
-*Last Evolved: 2026-11-24 07:58:11*
+*Last Evolved: 2026-12-01 18:54:43*
