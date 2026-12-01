@@ -240,9 +240,10 @@ def discover_active_repos(
     for lang in langs:
         rc, out, _ = _run_gh([
             "search", "repos",
+            "--archived=false",
             "--language", lang,
             "--stars", f">={min_stars}",
-            "--pushed", f">={since}",
+            "--updated", f">={since}",
             "--sort", "updated",
             "--limit", str(max(limit, 15)),
             "--json", "fullName,stargazersCount,language,description,url,updatedAt,openIssuesCount",
@@ -367,6 +368,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     upd_p.add_argument("--backlog", type=Path, default=DEFAULT_BACKLOG_PATH)
     upd_p.add_argument("--markdown", type=Path, default=DEFAULT_TRACKER_MD)
 
+    rec_p = sub.add_parser("record-cycle", help="Record a daily OSS research/contribution cycle")
+    rec_p.add_argument("--json-file", type=Path, required=True, help="JSON payload file with cycle fields")
+    rec_p.add_argument("--ledger", type=Path, default=DEFAULT_OSS_LEDGER_PATH)
+    rec_p.add_argument("--markdown", type=Path, default=DEFAULT_OSS_TRACKER_MD)
+
     args = parser.parse_args(argv)
     if args.cmd == "discover":
         repos = discover_active_repos(
@@ -377,6 +383,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             languages=args.languages,
         )
         print(json.dumps(repos, indent=2))
+        return 0
+    if args.cmd == "record-cycle":
+        payload = json.loads(args.json_file.read_text(encoding="utf-8"))
+        cycle = record_research_cycle(
+            args.ledger,
+            args.markdown,
+            repos_researched=payload.get("repos_researched"),
+            issues_investigated=payload.get("issues_investigated"),
+            reproduced=payload.get("problems_reproduced"),
+            fixes_implemented=payload.get("fixes_implemented"),
+            tests_executed=payload.get("tests_executed"),
+            prs_submitted=payload.get("prs_submitted"),
+            in_progress=payload.get("in_progress"),
+            reasons_not_submitted=payload.get("reasons_not_submitted"),
+        )
+        print(json.dumps(cycle, indent=2))
         return 0
     if args.cmd == "vet":
         res = vet_issue(args.repo, args.issue, min_stars=args.min_stars)
