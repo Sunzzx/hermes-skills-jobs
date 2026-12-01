@@ -16,6 +16,17 @@ from typing import Any, Dict, List, Optional
 HERMES_DIR = Path.home() / ".hermes"
 DEFAULT_BACKLOG_PATH = HERMES_DIR / "state" / "ENGINEERING_BACKLOG.json"
 DEFAULT_TRACKER_MD = HERMES_DIR / "ENGINEERING_TRACKER.md"
+DEFAULT_OSS_LEDGER_PATH = HERMES_DIR / "state" / "OSS_RESEARCH_LEDGER.json"
+DEFAULT_OSS_TRACKER_MD = HERMES_DIR / "OSS_RESEARCH_TRACKER.md"
+
+DISCOVERY_TOPICS = (
+    "ai-agent",
+    "llm",
+    "developer-tools",
+    "python",
+    "typescript",
+    "cli",
+)
 
 VALID_STAGES = (
     "Proposed",
@@ -173,9 +184,174 @@ def render_tracker_markdown(data: Dict[str, Any], md_path: Path, backlog_path: P
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def load_oss_ledger(ledger_path: Path = DEFAULT_OSS_LEDGER_PATH) -> Dict[str, Any]:
+    if ledger_path.exists():
+        try:
+            data = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("repos_researched", {})
+                data.setdefault("issues_investigated", [])
+                data.setdefault("cycles", [])
+                return data
+        except Exception:
+            pass
+    return {"schema_version": 1, "repos_researched": {}, "issues_investigated": [], "cycles": []}
+
+
+def should_skip_repo(
+    repo: str,
+    ledger: Dict[str, Any],
+    *,
+    cooldown_days: int = 7,
+    now: Optional[datetime.datetime] = None,
+) -> bool:
+    """Return True when *repo* was already researched within *cooldown_days*."""
+    entry = ledger.get("repos_researched", {}).get(repo)
+    if not entry:
+        return False
+    ts_raw = entry.get("last_researched_at")
+    if not ts_raw:
+        return False
+    try:
+        ref = now or datetime.datetime.now().astimezone()
+        ts = datetime.datetime.fromisoformat(str(ts_raw))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=ref.tzinfo)
+        return (ref - ts).total_seconds() < cooldown_days * 86400
+    except Exception:
+        return False
+
+
+def discover_active_repos(
+    *,
+    ledger_path: Path = DEFAULT_OSS_LEDGER_PATH,
+    min_stars: int = 500,
+    limit: int = 12,
+    cooldown_days: int = 7,
+    languages: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Discover actively maintained GitHub repos across Python/TS/JS/AI/infra excluding recently audited ones."""
+    ledger = load_oss_ledger(ledger_path)
+    since = (datetime.date.today() - datetime.timedelta(days=14)).isoformat()
+    langs = languages or ["Python", "TypeScript"]
+    seen: set[str] = set()
+    candidates: List[Dict[str, Any]] = []
+
+    for lang in langs:
+        rc, out, _ = _run_gh([
+            "search", "repos",
+            "--language", lang,
+            "--stars", f">={min_stars}",
+            "--pushed", f">={since}",
+            "--sort", "updated",
+            "--limit", str(max(limit, 15)),
+            "--json", "fullName,stargazersCount,language,description,url,updatedAt,openIssuesCount",
+        ])
+        if rc != 0 or not out:
+            continue
+        for item in json.loads(out):
+            name = str(item.get("fullName") or "")
+            if not name or name in seen or should_skip_repo(name, ledger, cooldown_days=cooldown_days):
+                continue
+            seen.add(name)
+            candidates.append(item)
+
+    candidates.sort(key=lambda r: int(r.get("stargazersCount") or 0), reverse=True)
+    return candidates[:limit]
+
+
+def record_research_cycle(
+    ledger_path: Path,
+    tracker_md_path: Path,
+    *,
+    repos_researched: Optional[List[str]] = None,
+    issues_investigated: Optional[List[Dict[str, Any]]] = None,
+    reproduced: Optional[List[str]] = None,
+    fixes_implemented: Optional[List[str]] = None,
+    tests_executed: Optional[List[str]] = None,
+    prs_submitted: Optional[List[str]] = None,
+    in_progress: Optional[List[str]] = None,
+    reasons_not_submitted: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Persist a daily OSS research/contribution cycle to OSS_RESEARCH_LEDGER.json and render OSS_RESEARCH_TRACKER.md."""
+    ledger = load_oss_ledger(ledger_path)
+    now_iso = datetime.datetime.now().astimezone().isoformat()
+    ledger["updated_at"] = now_iso
+
+    for repo in repos_researched or []:
+        prev = ledger["repos_researched"].get(repo, {})
+        ledger["repos_researched"][repo] = {
+            "last_researched_at": now_iso,
+            "times_checked": int(prev.get("times_checked", 0)) + 1,
+        }
+
+    for iss in issues_investigated or []:
+        if iss not in ledger["issues_investigated"]:
+            ledger["issues_investigated"].append({**iss, "recorded_at": now_iso})
+
+    cycle = {
+        "timestamp": now_iso,
+        "repos_researched": repos_researched or [],
+        "issues_investigated": issues_investigated or [],
+        "problems_reproduced": reproduced or [],
+        "fixes_implemented": fixes_implemented or [],
+        "tests_executed": tests_executed or [],
+        "prs_submitted": prs_submitted or [],
+        "in_progress": in_progress or [],
+        "reasons_not_submitted": reasons_not_submitted or [],
+    }
+    ledger["cycles"].append(cycle)
+    ledger["cycles"] = ledger["cycles"][-60:]
+    ledger["issues_investigated"] = ledger["issues_investigated"][-300:]
+
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+    render_oss_tracker_markdown(ledger, tracker_md_path, ledger_path)
+    return cycle
+
+
+def render_oss_tracker_markdown(ledger: Dict[str, Any], md_path: Path, ledger_path: Path) -> None:
+    lines = [
+        "# Daily Open-Source Research & Contribution Tracker",
+        "",
+        f"Last Updated: {ledger.get('updated_at', '')}",
+        f"Machine Ledger: `{ledger_path}`",
+        "",
+        "## Recent Daily Research Cycles",
+        "",
+    ]
+    for c in reversed(ledger.get("cycles", [])[-10:]):
+        lines.extend([
+            f"### Cycle {c.get('timestamp', '')}",
+            f"- **Repositories researched:** {', '.join(c.get('repos_researched') or []) or 'None'}",
+            f"- **Issues investigated:** {len(c.get('issues_investigated') or [])}",
+        ])
+        for iss in c.get("issues_investigated") or []:
+            lines.append(
+                f"  - `{iss.get('repo')}#{iss.get('issue')}` — {iss.get('verdict', '')}: {iss.get('reason', '')}"
+            )
+        lines.extend([
+            f"- **Problems reproduced:** {', '.join(c.get('problems_reproduced') or []) or 'None'}",
+            f"- **Fixes implemented:** {', '.join(c.get('fixes_implemented') or []) or 'None'}",
+            f"- **Tests executed:** {'; '.join(c.get('tests_executed') or []) or 'None'}",
+            f"- **PRs submitted:** {', '.join(c.get('prs_submitted') or []) or 'None'}",
+            f"- **In progress:** {', '.join(c.get('in_progress') or []) or 'None'}",
+            f"- **Reasons not submitted:** {'; '.join(c.get('reasons_not_submitted') or []) or 'None'}",
+            "",
+        ])
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Policy-aware OSS issue vetting and engineering backlog CLI")
+    parser = argparse.ArgumentParser(description="Policy-aware OSS discovery, issue vetting, and engineering tracker CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    disc_p = sub.add_parser("discover", help="Discover popular, recently updated OSS repos skipping cooldown ones")
+    disc_p.add_argument("--min-stars", type=int, default=500)
+    disc_p.add_argument("--limit", type=int, default=10)
+    disc_p.add_argument("--cooldown-days", type=int, default=7)
+    disc_p.add_argument("--lang", action="append", dest="languages", help="Filter language (repeatable)")
+    disc_p.add_argument("--ledger", type=Path, default=DEFAULT_OSS_LEDGER_PATH)
 
     vet_p = sub.add_parser("vet", help="Vet an upstream GitHub issue for stars, duplicates, and AI policy")
     vet_p.add_argument("repo", help="owner/repo")
@@ -192,6 +368,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     upd_p.add_argument("--markdown", type=Path, default=DEFAULT_TRACKER_MD)
 
     args = parser.parse_args(argv)
+    if args.cmd == "discover":
+        repos = discover_active_repos(
+            ledger_path=args.ledger,
+            min_stars=args.min_stars,
+            limit=args.limit,
+            cooldown_days=args.cooldown_days,
+            languages=args.languages,
+        )
+        print(json.dumps(repos, indent=2))
+        return 0
     if args.cmd == "vet":
         res = vet_issue(args.repo, args.issue, min_stars=args.min_stars)
         print(json.dumps(res, indent=2))

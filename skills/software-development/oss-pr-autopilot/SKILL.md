@@ -1,7 +1,7 @@
 ---
 name: oss-pr-autopilot
-description: Vet upstream open-source issues against star count, duplicate PRs, and repository AI_POLICY/CONTRIBUTING guidelines, and track deliverables across verified lifecycle stages.
-version: 0.1.0
+description: Daily open-source repository research, strict bug/issue vetting (star count, duplicate PR guard, AI_POLICY/CONTRIBUTING check), reproduction, verified fixing, PR submission, and persistent cycle tracking.
+version: 0.2.0
 author: Ayush Kandwal (Sunzzx), Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -10,21 +10,21 @@ metadata:
     tags: [open-source, github, pull-requests, policy-gate, engineering-tracker]
     related_skills: []
 ---
-# OSS PR Autopilot & Accountability Skill
+# OSS PR Autopilot & Daily Research Skill
 
-Automate pre-flight vetting before writing or submitting open-source pull requests, and record every engineering task honestly in `~/.hermes/state/ENGINEERING_BACKLOG.json` and `~/.hermes/ENGINEERING_TRACKER.md`.
+Operate as a high-rigor open-source contributor on popular, actively maintained repositories across AI/ML, Python, TypeScript/JavaScript, developer tools, and infrastructure.
 
-## When to Use
-- Before starting work on any upstream open-source issue (`>= 100` stars).
-- Before opening a PR, to confirm zero competing open/merged PRs and verify `AI_POLICY.md` / `CONTRIBUTING.md`.
-- After implementing, testing, pushing, or submitting a PR, to advance its verified lifecycle stage (`Proposed` -> `In progress` -> `Implemented locally` -> `Tested` -> `Committed and pushed` -> `PR submitted` -> `PR merged`).
-
-## How to Run
-- Vet an upstream issue:
-  `oss-pr-autopilot vet <owner/repo> <issue_number>`
-- Advance a tracked task and regenerate the Markdown ledger:
-  `oss-pr-autopilot update-task <task_id> --status "PR submitted" --link "https://github.com/..." --work "..."`
-
-## Rules
-1. Never submit an autonomous PR to a repository whose `AI_POLICY.md` / `CONTRIBUTING.md` prohibits autonomous agents (`ai_policy == "autonomous_disallowed"`). Stage a clean rebased branch + compare URL for human review instead.
-2. Always write/run a failing reproduction check first, pass the relevant test suite and linters, and verify `gh pr create` before marking `PR submitted`.
+## Daily Workflow
+1. **Discover Candidates (Deduplicated):**
+   - Run `oss-pr-autopilot discover --lang Python --lang TypeScript --lang Go --min-stars 500 --limit 10` (skips repos researched within the 7-day cooldown in `~/.hermes/state/OSS_RESEARCH_LEDGER.json`).
+   - Examine recent commits, open bug reports, regressions, and existing PRs.
+2. **Mandatory Pre-PR Research Gate:**
+   - Run `oss-pr-autopilot vet <owner/repo> <issue_number>` AND read `CONTRIBUTING.md`, architecture, and related issue threads.
+   - Abort immediately if `competing_prs` is non-empty, `ai_policy == "autonomous_disallowed"`, or the issue cannot be concretely reproduced.
+3. **Implementation & Critical Verification:**
+   - Fork/branch cleanly in `~/Developer/oss-forge/<repo>`.
+   - Reproduce the issue with a failing test first, implement the minimal surgical fix, add regression tests, run the relevant test suite + linters/type checks, and audit your own diff.
+   - Never force a PR if no genuine opportunity exists.
+4. **Submit & Track:**
+   - Commit with a clear message explaining root cause and fix, push to `Sunzzx` fork, and run `gh pr create` following the upstream PR template (or log exact permission/policy blocker and compare URL honestly).
+   - Persist every cycle's investigated repos, issues, reproduction results, test outcomes, PRs, and skip reasons into `~/.hermes/state/OSS_RESEARCH_LEDGER.json`, `~/.hermes/OSS_RESEARCH_TRACKER.md`, and `~/.hermes/state/ENGINEERING_BACKLOG.json`.

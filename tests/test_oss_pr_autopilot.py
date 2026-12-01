@@ -1,8 +1,8 @@
+import datetime
+import importlib.util
 import json
-import sys
 import tempfile
 import unittest
-import importlib.util
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -61,6 +61,25 @@ class TestOssPrAutopilot(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 mod.update_backlog_task(backlog, "demo-task", status="InventedStatus")
+
+    def test_repo_cooldown_and_oss_research_ledger(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger_path = Path(td) / "OSS_RESEARCH_LEDGER.json"
+            md_path = Path(td) / "OSS_RESEARCH_TRACKER.md"
+            now = datetime.datetime(2026, 12, 1, 18, 0, tzinfo=datetime.timezone.utc)
+
+            cycle = mod.record_research_cycle(
+                ledger_path,
+                md_path,
+                repos_researched=["encode/httpx"],
+                issues_investigated=[{"repo": "encode/httpx", "issue": 3712, "verdict": "SKIPPED", "reason": "4 open PRs already exist"}],
+                reasons_not_submitted=["Competing PRs already open on encode/httpx#3712"],
+            )
+            self.assertEqual(cycle["repos_researched"], ["encode/httpx"])
+            loaded = mod.load_oss_ledger(ledger_path)
+            self.assertTrue(mod.should_skip_repo("encode/httpx", loaded, cooldown_days=7))
+            self.assertFalse(mod.should_skip_repo("pallets/click", loaded, cooldown_days=7))
+            self.assertIn("4 open PRs already exist", md_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
