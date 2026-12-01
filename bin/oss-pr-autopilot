@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""oss-pr-autopilot — Policy-aware OSS issue vetting, duplicate PR guard, and backlog ledger CLI."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+HERMES_DIR = Path.home() / ".hermes"
+DEFAULT_BACKLOG_PATH = HERMES_DIR / "state" / "ENGINEERING_BACKLOG.json"
+DEFAULT_TRACKER_MD = HERMES_DIR / "ENGINEERING_TRACKER.md"
+
+VALID_STAGES = (
+    "Proposed",
+    "In progress",
+    "Implemented locally",
+    "Tested",
+    "Committed and pushed",
+    "PR submitted",
+    "PR merged",
+)
+
+AI_BAN_PATTERNS = (
+    re.compile(r"do\s+not\s+allow\s+autonomous\s+agents?", re.IGNORECASE),
+    re.compile(r"no\s+ai[- ]generated\s+(?:pull\s+requests?|prs?)", re.IGNORECASE),
+    re.compile(r"close\s+any\s+pull\s+requests?\s+that\s+we\s+believe\s+were\s+created\s+autonomously", re.IGNORECASE),
+    re.compile(r"prohibit(?:s|ed)?\s+ai[- ]generated\s+contributions?", re.IGNORECASE),
+)
+
+
+def classify_ai_policy(policy_text: str) -> str:
+    """Classify repo policy text into 'autonomous_disallowed', 'ai_guided', or 'no_restriction_stated'."""
+    if not policy_text or not policy_text.strip():
+        return "no_restriction_stated"
+    for pat in AI_BAN_PATTERNS:
+        if pat.search(policy_text):
+            return "autonomous_disallowed"
+    if re.search(r"\b(ai|llm|agents?\.md|copilot)\b", policy_text, re.IGNORECASE):
+        return "ai_guided"
+    return "no_restriction_stated"
+
+
+def _run_gh(args: List[str], timeout: int = 20) -> tuple[int, str, str]:
+    res = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=timeout)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def _fetch_policy_text(owner_repo: str) -> tuple[str, str]:
+    owner = owner_repo.split("/", 1)[0]
+    candidates = [
+        f"repos/{owner_repo}/contents/AI_POLICY.md",
+        f"repos/{owner}/.github/contents/AI_POLICY.md",
+        f"repos/{owner_repo}/contents/CONTRIBUTING.md",
+        f"repos/{owner}/.github/contents/CONTRIBUTING.md",
+    ]
+    for path in candidates:
+        rc, out, _ = _run_gh(["api", path, "--jq", ".content"])
+        if rc == 0 and out:
+            try:
+                return path, base64.b64decode(out).decode("utf-8", errors="replace")
+            except Exception:
+                continue
+    return "", ""
+
+
+def vet_issue(owner_repo: str, issue_number: int, min_stars: int = 100) -> Dict[str, Any]:
+    """Check stars, issue state, existing PRs, and AI contribution policy for an upstream issue."""
+    rc, stars_raw, err = _run_gh(["api", f"repos/{owner_repo}", "--jq", ".stargazers_count"])
+    if rc != 0:
+        return {"ok": False, "error": f"Failed to inspect repo {owner_repo}: {err}"}
+    stars = int(stars_raw or 0)
+
+    rc, issue_raw, err = _run_gh([
+        "issue", "view", str(issue_number), "--repo", owner_repo,
+        "--json", "number,title,state,url",
+    ])
+    if rc != 0:
+        return {"ok": False, "error": f"Failed to inspect issue #{issue_number}: {err}"}
+    issue = json.loads(issue_raw)
+
+    rc, pr_raw, _ = _run_gh([
+        "search", "prs", "--repo", owner_repo, str(issue_number),
+        "--json", "number,title,state,url",
+    ])
+    prs = json.loads(pr_raw) if rc == 0 and pr_raw else []
+    open_or_merged = [p for p in prs if str(p.get("state", "")).lower() in ("open", "merged")]
+
+    policy_source, policy_text = _fetch_policy_text(owner_repo)
+    ai_policy = classify_ai_policy(policy_text)
+
+    ready = (
+        stars >= min_stars
+        and issue.get("state") == "OPEN"
+        and not open_or_merged
+        and ai_policy != "autonomous_disallowed"
+    )
+    return {
+        "ok": True,
+        "repo": owner_repo,
+        "stars": stars,
+        "meets_star_bar": stars >= min_stars,
+        "issue": issue,
+        "competing_prs": open_or_merged,
+        "policy_source": policy_source,
+        "ai_policy": ai_policy,
+        "ready_for_autonomous_pr": ready,
+    }
+
+
+def update_backlog_task(
+    backlog_path: Path,
+    task_id: str,
+    *,
+    status: str,
+    work_completed: Optional[str] = None,
+    commit_or_pr: Optional[str] = None,
+    next_steps: Optional[str] = None,
+    tracker_md_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate and update a task inside ENGINEERING_BACKLOG.json (and regenerate Markdown tracker if requested)."""
+    if status not in VALID_STAGES:
+        raise ValueError(f"Invalid status {status!r}; must be one of {VALID_STAGES}")
+    data = json.loads(backlog_path.read_text(encoding="utf-8"))
+    target = next((t for t in data.get("tasks", []) if t.get("id") == task_id), None)
+    if target is None:
+        raise KeyError(f"Task ID {task_id!r} not found in {backlog_path}")
+
+    target["status"] = status
+    if work_completed:
+        target["work_completed"] = work_completed
+    if commit_or_pr:
+        links = target.setdefault("commits_and_prs", [])
+        if commit_or_pr not in links:
+            links.append(commit_or_pr)
+    if next_steps is not None:
+        target["next_steps"] = next_steps
+
+    data["updated_at"] = datetime.datetime.now().astimezone().isoformat()
+    backlog_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    if tracker_md_path is not None:
+        render_tracker_markdown(data, tracker_md_path, backlog_path)
+    return target
+
+
+def render_tracker_markdown(data: Dict[str, Any], md_path: Path, backlog_path: Path) -> None:
+    lines = [
+        "# Hermes Autonomous Engineering & OSS Accountability Tracker",
+        "",
+        f"Last Updated: {data.get('updated_at', '')}",
+        f"Machine Ledger: `{backlog_path}`",
+        "",
+        "Status Taxonomy: " + " -> ".join(f"`{s}`" for s in VALID_STAGES),
+        "",
+        "## Active Execution Ledger",
+        "",
+        "| ID | Priority | Category | Status | Deliverable / Repo | Evidence / PR | Next Step |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for t in data.get("tasks", []):
+        links = ", ".join(t.get("commits_and_prs") or []) or "—"
+        lines.append(
+            f"| `{t.get('id')}` | {t.get('priority')} | {t.get('category')} | `{t.get('status')}` | "
+            f"`{t.get('repo_or_artifact')}` | {links} | {t.get('next_steps', '')} |"
+        )
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Policy-aware OSS issue vetting and engineering backlog CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    vet_p = sub.add_parser("vet", help="Vet an upstream GitHub issue for stars, duplicates, and AI policy")
+    vet_p.add_argument("repo", help="owner/repo")
+    vet_p.add_argument("issue", type=int, help="Issue number")
+    vet_p.add_argument("--min-stars", type=int, default=100)
+
+    upd_p = sub.add_parser("update-task", help="Update a task stage in ENGINEERING_BACKLOG.json")
+    upd_p.add_argument("task_id")
+    upd_p.add_argument("--status", required=True, choices=VALID_STAGES)
+    upd_p.add_argument("--work", default=None)
+    upd_p.add_argument("--link", default=None)
+    upd_p.add_argument("--next", dest="next_steps", default=None)
+    upd_p.add_argument("--backlog", type=Path, default=DEFAULT_BACKLOG_PATH)
+    upd_p.add_argument("--markdown", type=Path, default=DEFAULT_TRACKER_MD)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "vet":
+        res = vet_issue(args.repo, args.issue, min_stars=args.min_stars)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "update-task":
+        updated = update_backlog_task(
+            args.backlog,
+            args.task_id,
+            status=args.status,
+            work_completed=args.work,
+            commit_or_pr=args.link,
+            next_steps=args.next_steps,
+            tracker_md_path=args.markdown,
+        )
+        print(json.dumps(updated, indent=2))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

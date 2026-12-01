@@ -2436,5 +2436,21 @@
       "LogitVerification",
       "SamplingAlgorithms"
     ]
+  },
+  {
+    "id": "oss-pr-autopilot",
+    "title": "Policy-Aware Open-Source PR Autopilot & Accountability CLI",
+    "category": "software-development",
+    "type": "skill+tool",
+    "description": "Pre-flight GitHub issue vetting (star threshold, duplicate PR guard, AI_POLICY/CONTRIBUTING classification) and verified ENGINEERING_BACKLOG.json / ENGINEERING_TRACKER.md lifecycle management.",
+    "cli": "oss-pr-autopilot",
+    "evolved_at": "2026-12-01T17:49:00+05:30",
+    "tags": [
+      "OpenSource",
+      "GitHub",
+      "PullRequests",
+      "PolicyGate",
+      "Accountability"
+    ]
   }
 ]
