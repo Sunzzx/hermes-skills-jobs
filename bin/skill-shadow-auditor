@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Audit Hermes skill roots for shadow collisions and nested skills symlink loops."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+# Hermes skill load precedence (highest first). Local always beats external.
+PRECEDENCE = ("project", "local", "create_dir", "external")
+
+DEFAULT_ROOTS = (
+    ("local", Path.home() / ".hermes" / "skills"),
+    ("external", Path.home() / ".agents" / "skills"),
+    ("external", Path.home() / ".gemini" / "config" / "skills"),
+)
+
+FRONTMATTER_NAME = re.compile(r"(?m)^name:\s*[\"']?([A-Za-z0-9._-]+)[\"']?\s*$")
+
+
+def expand_root(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def read_skill_name(skill_md: Path) -> str:
+    """Return frontmatter name, else the parent directory name."""
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="replace")[:4000]
+    except OSError:
+        return skill_md.parent.name
+    match = FRONTMATTER_NAME.search(text)
+    if match:
+        return match.group(1).strip()
+    return skill_md.parent.name
+
+
+def is_nested_skills_path(path: Path) -> bool:
+    """True when path contains repeated consecutive 'skills' path segments."""
+    parts = [p.lower() for p in path.parts]
+    for index in range(len(parts) - 1):
+        if parts[index] == "skills" and parts[index + 1] == "skills":
+            return True
+    return False
+
+
+def nested_skills_depth(path: Path) -> int:
+    parts = [p.lower() for p in path.parts]
+    max_run = 0
+    run = 0
+    for part in parts:
+        if part == "skills":
+            run += 1
+            max_run = max(max_run, run)
+        else:
+            run = 0
+    return max_run
+
+
+def discover_self_skills_symlinks(root: Path, *, max_entries: int = 5000) -> list[dict[str, Any]]:
+    """Find skills/skills self-referential symlinks without following them."""
+    findings: list[dict[str, Any]] = []
+    if not root.exists():
+        return findings
+
+    seen_dirs: set[Path] = set()
+    stack = [root]
+    scanned = 0
+    while stack and scanned < max_entries:
+        current = stack.pop()
+        try:
+            resolved = current.resolve()
+        except OSError:
+            continue
+        if resolved in seen_dirs:
+            continue
+        seen_dirs.add(resolved)
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            scanned += 1
+            if scanned > max_entries:
+                break
+            if entry.is_symlink() and entry.name == "skills":
+                try:
+                    target = entry.resolve()
+                    parent_skills = entry.parent.resolve()
+                except OSError as exc:
+                    findings.append(
+                        {
+                            "path": str(entry),
+                            "issue": "unresolvable_skills_symlink",
+                            "error": str(exc),
+                            "safe_to_remove": False,
+                        }
+                    )
+                    continue
+                loops_to_self = target == parent_skills
+                loops_to_ancestor = False
+                if not loops_to_self:
+                    try:
+                        target.relative_to(parent_skills)
+                        # target is inside parent tree; still dangerous if named skills nest
+                        loops_to_ancestor = "skills" in {p.lower() for p in target.parts}
+                    except ValueError:
+                        loops_to_ancestor = False
+                if loops_to_self or (target == parent_skills.parent / "skills"):
+                    findings.append(
+                        {
+                            "path": str(entry),
+                            "target": str(target),
+                            "issue": "self_referential_skills_symlink",
+                            "safe_to_remove": True,
+                        }
+                    )
+                elif loops_to_ancestor and nested_skills_depth(entry) >= 1:
+                    findings.append(
+                        {
+                            "path": str(entry),
+                            "target": str(target),
+                            "issue": "nested_skills_symlink",
+                            "safe_to_remove": False,
+                        }
+                    )
+                # Do not follow self-referential skills symlinks.
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                stack.append(entry)
+            elif entry.is_dir() and entry.is_symlink():
+                # Follow non-skills directory symlinks once (resolved path de-duped).
+                stack.append(entry)
+    return findings
+
+
+def iter_skill_files(root: Path, *, follow_symlinks: bool = False, max_files: int = 20000) -> list[Path]:
+    """Collect SKILL.md paths under root without walking nested skills/skills loops."""
+    results: list[Path] = []
+    if not root.exists():
+        return results
+
+    def on_error(_exc: OSError) -> None:
+        return
+
+    # Manual walk so we can skip self-referential skills symlinks.
+    seen_dirs: set[Path] = set()
+    stack = [root]
+    while stack and len(results) < max_files:
+        current = stack.pop()
+        try:
+            resolved = current.resolve()
+        except OSError:
+            continue
+        if resolved in seen_dirs:
+            continue
+        seen_dirs.add(resolved)
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                name = entry.name
+                path = Path(entry.path)
+            except OSError:
+                continue
+            if name == "SKILL.md" and entry.is_file(follow_symlinks=True):
+                results.append(path)
+                if len(results) >= max_files:
+                    break
+                continue
+            is_dir = entry.is_dir(follow_symlinks=False)
+            is_link = entry.is_symlink()
+            if name == "skills" and is_link:
+                # Skip nested skills symlink entirely (prevents infinite expansion).
+                continue
+            if is_dir and not is_link:
+                stack.append(path)
+            elif is_dir and is_link and follow_symlinks:
+                stack.append(path)
+    return results
+
+
+def classify_root_kind(path: Path, configured: list[tuple[str, Path]]) -> str:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    for kind, root in configured:
+        try:
+            resolved.relative_to(root.resolve())
+            return kind
+        except Exception:
+            continue
+    return "external"
+
+
+def audit(
+    roots: list[tuple[str, Path]] | None = None,
+    *,
+    follow_symlinks: bool = False,
+) -> dict[str, Any]:
+    configured = roots or [(kind, expand_root(path)) for kind, path in DEFAULT_ROOTS]
+    # De-dupe identical resolved roots while preserving first kind.
+    unique_roots: list[tuple[str, Path]] = []
+    seen_root: set[Path] = set()
+    for kind, root in configured:
+        resolved = expand_root(root)
+        if resolved in seen_root:
+            continue
+        seen_root.add(resolved)
+        unique_roots.append((kind, resolved))
+
+    skill_index: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    nested_paths: list[dict[str, Any]] = []
+    symlink_issues: list[dict[str, Any]] = []
+    missing_roots: list[str] = []
+    scanned_files = 0
+
+    for kind, root in unique_roots:
+        if not root.exists():
+            missing_roots.append(str(root))
+            continue
+        symlink_issues.extend(discover_self_skills_symlinks(root))
+        files = iter_skill_files(root, follow_symlinks=follow_symlinks)
+        for skill_md in files:
+            scanned_files += 1
+            name = read_skill_name(skill_md)
+            nested = is_nested_skills_path(skill_md)
+            depth = nested_skills_depth(skill_md)
+            record = {
+                "name": name,
+                "path": str(skill_md),
+                "root": str(root),
+                "kind": kind,
+                "nested_skills_path": nested,
+                "skills_segment_run": depth,
+            }
+            skill_index[name].append(record)
+            if nested:
+                nested_paths.append(record)
+
+    shadows: list[dict[str, Any]] = []
+    for name, copies in sorted(skill_index.items()):
+        if len(copies) < 2:
+            continue
+        # Winner = highest precedence kind, then shortest path, then lexical path.
+        def rank(item: dict[str, Any]) -> tuple[int, int, str]:
+            try:
+                kind_rank = PRECEDENCE.index(item["kind"])
+            except ValueError:
+                kind_rank = len(PRECEDENCE)
+            return (kind_rank, len(item["path"]), item["path"])
+
+        ordered = sorted(copies, key=rank)
+        winner = ordered[0]
+        losers = ordered[1:]
+        shadows.append(
+            {
+                "name": name,
+                "winner": winner,
+                "shadowed": losers,
+                "copy_count": len(copies),
+            }
+        )
+
+    safe_fixes = [item for item in symlink_issues if item.get("safe_to_remove")]
+    return {
+        "version": __version__,
+        "scanned_skill_files": scanned_files,
+        "unique_skill_names": len(skill_index),
+        "roots": [{"kind": kind, "path": str(root)} for kind, root in unique_roots],
+        "missing_roots": missing_roots,
+        "self_referential_skills_symlinks": symlink_issues,
+        "safe_fix_candidates": safe_fixes,
+        "nested_skill_paths": nested_paths,
+        "shadow_collisions": shadows,
+        "summary": {
+            "symlink_issues": len(symlink_issues),
+            "safe_fix_candidates": len(safe_fixes),
+            "nested_paths": len(nested_paths),
+            "shadow_collisions": len(shadows),
+        },
+    }
+
+
+def apply_safe_fixes(report: dict[str, Any], *, dry_run: bool = True) -> list[dict[str, Any]]:
+    """Remove only self-referential skills/skills symlinks marked safe_to_remove."""
+    actions: list[dict[str, Any]] = []
+    for item in report.get("safe_fix_candidates", []):
+        path = Path(item["path"])
+        action = {
+            "path": str(path),
+            "target": item.get("target"),
+            "dry_run": dry_run,
+            "removed": False,
+            "error": None,
+        }
+        if dry_run:
+            action["would_remove"] = True
+            actions.append(action)
+            continue
+        try:
+            if not path.is_symlink():
+                action["error"] = "not a symlink at apply time"
+            else:
+                path.unlink()
+                action["removed"] = True
+        except OSError as exc:
+            action["error"] = str(exc)
+        actions.append(action)
+    return actions
+
+
+def render_text(report: dict[str, Any], actions: list[dict[str, Any]] | None = None) -> str:
+    lines: list[str] = []
+    summary = report["summary"]
+    lines.append(
+        f"skill-shadow-auditor v{report['version']}: "
+        f"{report['scanned_skill_files']} SKILL.md files, "
+        f"{report['unique_skill_names']} names"
+    )
+    lines.append(
+        "summary: "
+        f"symlink_issues={summary['symlink_issues']} "
+        f"safe_fixes={summary['safe_fix_candidates']} "
+        f"nested_paths={summary['nested_paths']} "
+        f"shadows={summary['shadow_collisions']}"
+    )
+    if report["missing_roots"]:
+        lines.append("missing roots:")
+        for root in report["missing_roots"]:
+            lines.append(f"  - {root}")
+
+    if report["self_referential_skills_symlinks"]:
+        lines.append("\nsymlink issues:")
+        for item in report["self_referential_skills_symlinks"]:
+            safe = "SAFE_FIX" if item.get("safe_to_remove") else "manual"
+            target = item.get("target", item.get("error", ""))
+            lines.append(f"  [{safe}] {item['issue']}: {item['path']} -> {target}")
+
+    if report["nested_skill_paths"]:
+        lines.append("\nnested skills paths (first 20):")
+        for item in report["nested_skill_paths"][:20]:
+            lines.append(
+                f"  depth={item['skills_segment_run']} {item['name']}: {item['path']}"
+            )
+
+    if report["shadow_collisions"]:
+        lines.append("\nshadow collisions (first 20):")
+        for item in report["shadow_collisions"][:20]:
+            winner = item["winner"]
+            lines.append(
+                f"  {item['name']} x{item['copy_count']}: "
+                f"winner={winner['kind']}:{winner['path']}"
+            )
+            for loser in item["shadowed"][:5]:
+                lines.append(f"    shadowed {loser['kind']}: {loser['path']}")
+
+    if actions is not None:
+        lines.append("\nfix actions:")
+        if not actions:
+            lines.append("  (none)")
+        for action in actions:
+            if action.get("removed"):
+                lines.append(f"  removed {action['path']}")
+            elif action.get("would_remove"):
+                lines.append(f"  would remove {action['path']}")
+            else:
+                lines.append(f"  skipped {action['path']}: {action.get('error')}")
+
+    if summary["safe_fix_candidates"] and actions is None:
+        lines.append(
+            "\nNext: re-run with --fix to delete safe self-referential "
+            "skills/skills symlinks (report-only by default)."
+        )
+    return "\n".join(lines)
+
+
+def parse_roots(values: list[str] | None) -> list[tuple[str, Path]] | None:
+    if not values:
+        return None
+    roots: list[tuple[str, Path]] = []
+    for raw in values:
+        if "=" in raw:
+            kind, path = raw.split("=", 1)
+            kind = kind.strip() or "external"
+            roots.append((kind, expand_root(path.strip())))
+        else:
+            roots.append(("external", expand_root(raw)))
+    return roots
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        action="append",
+        dest="roots",
+        help="Skill root as path or kind=path (repeatable). Defaults cover Hermes local + common external dirs.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Remove safe self-referential skills/skills symlinks after auditing",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --fix, only print planned removals",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = parser.parse_args(argv)
+
+    report = audit(parse_roots(args.roots))
+    actions: list[dict[str, Any]] | None = None
+    if args.fix or args.dry_run:
+        actions = apply_safe_fixes(report, dry_run=bool(args.dry_run or not args.fix))
+        report = {**report, "fix_actions": actions}
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_text(report, actions))
+
+    # Non-zero when unsafe nested pollution remains after optional fix.
+    remaining_safe = report["summary"]["safe_fix_candidates"]
+    if args.fix and not args.dry_run:
+        remaining_safe = sum(1 for a in (actions or []) if not a.get("removed"))
+    if remaining_safe or report["summary"]["nested_paths"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
