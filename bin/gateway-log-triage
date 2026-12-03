@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Summarize recurring Hermes gateway failures without exposing log payloads."""
+from __future__ import annotations
+import argparse
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[, .]\d+)?\s+")
+VOLATILE = [
+    (re.compile(r"0x[0-9a-fA-F]+"), "<address>"),
+    (re.compile(r"\b\d{4,}\b"), "<n>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
+    (re.compile(r"thread=[^ ]+"), "thread=<id>"),
+    (re.compile(r"\b(?:[A-Fa-f0-9]{32,}|gh[pousr]_[A-Za-z0-9_]{20,})\b"), "<redacted>"),
+]
+RULES = [
+    ("mcp_oauth_noninteractive", ("non-interactive environment", "mcp oauth requires browser authorization"), "Reauthorize the named MCP server in an interactive session; avoid retrying OAuth from a background run."),
+    ("mcp_oauth_token_refresh", ("token refresh failed",), "Check whether the cached provider grant was revoked or expired; reauthorize interactively."),
+    ("provider_stale_timeout", ("stale for", "provider has been unresponsive"), "Inspect provider latency and timeout settings; use an available fallback model."),
+    ("http_rate_limit", ("429", "rate limit"), "Reduce request concurrency and honor retry-after/backoff."),
+]
+
+def normalize(line: str) -> str:
+    text = TIMESTAMP.sub("", line).strip()
+    for pattern, replacement in VOLATILE:
+        text = pattern.sub(replacement, text)
+    return text[:300]
+
+def classify(text: str) -> tuple[str, str]:
+    lowered = text.lower()
+    for name, needles, advice in RULES:
+        if any(needle in lowered for needle in needles):
+            return name, advice
+    if "error" in lowered or "exception" in lowered or "failed" in lowered:
+        return "other_failure", "Inspect the first causal exception and adjacent events before changing configuration."
+    return "warning", "Review surrounding events and determine whether this warning affected a request."
+
+def analyze(lines: list[str], limit: int = 10) -> dict:
+    groups: dict[str, dict] = {}
+    total = 0
+    for number, raw in enumerate(lines, 1):
+        text = normalize(raw)
+        if not text:
+            continue
+        category, advice = classify(text)
+        if category == "warning" and "WARNING" not in text and "ERROR" not in text:
+            continue
+        total += 1
+        key = f"{category}: {re.sub(r'\s+', ' ', text).lower()}"
+        entry = groups.setdefault(key, {"category": category, "message": text, "count": 0, "first_line": number, "last_line": number, "recommendation": advice})
+        entry["count"] += 1
+        entry["last_line"] = number
+    findings = sorted(groups.values(), key=lambda item: (-item["count"], item["first_line"]))[:limit]
+    return {"analyzed_events": total, "unique_signatures": len(groups), "findings": findings}
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path, help="gateway log file, or '-' for stdin")
+    parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    args = parser.parse_args(argv)
+    if args.limit < 1:
+        parser.error("--limit must be positive")
+    try:
+        lines = sys.stdin.read().splitlines() if str(args.log) == "-" else args.log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        print(f"gateway-log-triage: {exc}", file=sys.stderr)
+        return 2
+    report = analyze(lines, args.limit)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Analyzed {report['analyzed_events']} events; {report['unique_signatures']} signatures")
+        for finding in report["findings"]:
+            print(f"\n{finding['category']} ({finding['count']}x, lines {finding['first_line']}-{finding['last_line']})")
+            print(f"  {finding['message']}\n  Next: {finding['recommendation']}")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
