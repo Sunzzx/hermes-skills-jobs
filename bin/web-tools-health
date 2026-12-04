@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""Audit Hermes web_search/web_extract backend readiness without printing secrets."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+NOUS_MANAGED = "nous"
+
+# Env vars that unlock keyed built-in web backends (names only; never print values).
+BACKEND_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "tavily": ("TAVILY_API_KEY",),
+    "perplexity": ("PERPLEXITY_API_KEY",),
+    "exa": ("EXA_API_KEY",),
+    "parallel": ("PARALLEL_API_KEY",),
+    "keenable": ("KEENABLE_API_KEY",),
+    "firecrawl": ("FIRECRAWL_API_KEY", "FIRECRAWL_API_URL"),
+    "searxng": ("SEARXNG_URL",),
+    "brave-free": ("BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"),
+}
+
+GATEWAY_LOG_PATTERNS = (
+    re.compile(r"web_search backend", re.I),
+    re.compile(r"web_extract backend", re.I),
+    re.compile(r"Firecrawl client initialization failed", re.I),
+    re.compile(r"no usable Nous identity", re.I),
+    re.compile(r"Nous Tool Gateway is not available", re.I),
+    re.compile(r"one-shot keyless rescue", re.I),
+)
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def default_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return expand_path(env)
+    return expand_path(Path.home() / ".hermes")
+
+
+def load_yaml_mapping(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        return _minimal_web_from_yaml(text)
+    except Exception:
+        return {}
+
+
+def _minimal_web_from_yaml(text: str) -> dict[str, Any]:
+    """Best-effort extraction of top-level web: when PyYAML is missing."""
+    web: dict[str, Any] = {}
+    in_web = False
+    for raw in text.splitlines():
+        if not in_web:
+            if re.match(r"^web:\s*$", raw):
+                in_web = True
+            continue
+        if raw and not raw.startswith((" ", "\t")) and not raw.startswith("#"):
+            break
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent >= 2 and ":" in stripped:
+            key, _, value = stripped.partition(":")
+            key = key.strip()
+            value = value.strip().strip("'\"")
+            if value == "":
+                continue
+            if value.lower() in {"true", "false"}:
+                web[key] = value.lower() == "true"
+            else:
+                web[key] = value
+    return {"web": web} if web else {}
+
+
+def read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _env_set(name: str, env: dict[str, str] | None = None) -> bool:
+    source = env if env is not None else os.environ
+    val = source.get(name)
+    return isinstance(val, str) and len(val.strip()) > 0
+
+
+def load_dotenv_keys(hermes_home: Path) -> dict[str, bool]:
+    """Return presence map for known backend env keys from process env + .env (no values)."""
+    presence: dict[str, bool] = {}
+    names = {n for keys in BACKEND_ENV_KEYS.values() for n in keys}
+    names.update(
+        {
+            "NOUS_API_KEY",
+            "OPENROUTER_API_KEY",
+            "TOOL_GATEWAY_USER_TOKEN",
+            "FIRECRAWL_GATEWAY_URL",
+            "PERPLEXITY_GATEWAY_URL",
+        }
+    )
+    for name in names:
+        presence[name] = _env_set(name)
+
+    env_file = hermes_home / ".env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, _, value = stripped.partition("=")
+                key = key.strip()
+                if key not in names:
+                    continue
+                value = value.strip().strip("'\"")
+                if value:
+                    presence[key] = True
+        except OSError:
+            pass
+    return presence
+
+
+def package_importable(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
+
+
+def classify_nous_identity(auth: dict[str, Any] | None) -> dict[str, Any]:
+    """Classify Nous portal identity without retaining token material."""
+    result: dict[str, Any] = {
+        "provider_present": False,
+        "has_tokens_object": False,
+        "has_access_token": False,
+        "has_refresh_token": False,
+        "pool_entries": 0,
+        "relogin_required": False,
+        "last_auth_error_code": None,
+        "last_auth_error_reason": None,
+        "last_auth_error_at": None,
+        "status": "missing",
+        "recommendation": "Run interactively: hermes auth add nous  (or /login)",
+    }
+    if not auth:
+        return result
+
+    providers = auth.get("providers")
+    if not isinstance(providers, dict):
+        return result
+    nous = providers.get("nous")
+    if not isinstance(nous, dict):
+        return result
+
+    result["provider_present"] = True
+    tokens = nous.get("tokens")
+    if isinstance(tokens, dict):
+        result["has_tokens_object"] = True
+        access = tokens.get("access_token")
+        refresh = tokens.get("refresh_token")
+        result["has_access_token"] = isinstance(access, str) and len(access) > 0
+        result["has_refresh_token"] = isinstance(refresh, str) and len(refresh) > 0
+
+    err = nous.get("last_auth_error")
+    if isinstance(err, dict):
+        result["relogin_required"] = bool(err.get("relogin_required"))
+        code = err.get("code")
+        reason = err.get("reason")
+        at = err.get("at")
+        result["last_auth_error_code"] = code if isinstance(code, str) else None
+        result["last_auth_error_reason"] = reason if isinstance(reason, str) else None
+        result["last_auth_error_at"] = at if isinstance(at, str) else None
+
+    pool = auth.get("credential_pool")
+    if isinstance(pool, dict):
+        entries = pool.get("nous")
+        if isinstance(entries, list):
+            result["pool_entries"] = len(entries)
+
+    if result["has_access_token"] and not result["relogin_required"]:
+        result["status"] = "ready"
+        result["recommendation"] = "Nous access token present; managed web route may work if entitled."
+    elif result["has_refresh_token"] and not result["relogin_required"]:
+        result["status"] = "refreshable"
+        result["recommendation"] = (
+            "Refresh token present without access; next capable session may refresh. "
+            "If web still fails, run: hermes auth add nous"
+        )
+    elif result["relogin_required"] or result["last_auth_error_code"]:
+        result["status"] = "needs_login"
+        result["recommendation"] = (
+            "Nous identity requires re-login "
+            f"(code={result['last_auth_error_code'] or 'unknown'}). "
+            "Run interactively: hermes auth add nous"
+        )
+    elif result["provider_present"] and not result["has_tokens_object"] and result["pool_entries"] == 0:
+        result["status"] = "needs_login"
+        result["recommendation"] = (
+            "Nous provider stub present but no tokens/credential pool entries. "
+            "Run interactively: hermes auth add nous"
+        )
+    else:
+        result["status"] = "needs_login"
+        result["recommendation"] = "No usable Nous identity for managed web. Run: hermes auth add nous"
+
+    return result
+
+
+def list_available_backends(env_presence: dict[str, bool]) -> list[dict[str, Any]]:
+    available: list[dict[str, Any]] = []
+    for backend, keys in BACKEND_ENV_KEYS.items():
+        hit = [k for k in keys if env_presence.get(k)]
+        if hit:
+            available.append(
+                {
+                    "backend": backend,
+                    "via": "env",
+                    "env_keys_present": hit,
+                    "status": "keyed_ready",
+                }
+            )
+    if package_importable("ddgs"):
+        available.append(
+            {
+                "backend": "ddgs",
+                "via": "package",
+                "env_keys_present": [],
+                "status": "package_ready",
+            }
+        )
+    return available
+
+
+def scan_gateway_log(
+    log_path: Path,
+    *,
+    max_lines: int = 8000,
+    max_hits: int = 40,
+) -> dict[str, Any]:
+    summary = {
+        "path": str(log_path) if log_path else None,
+        "exists": False,
+        "lines_scanned": 0,
+        "hit_count": 0,
+        "signature_counts": {},
+        "recent_hits": [],
+    }
+    if not log_path or not log_path.is_file():
+        return summary
+    summary["exists"] = True
+    try:
+        # Read tail efficiently for large logs.
+        data = log_path.read_bytes()
+    except OSError:
+        return summary
+
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    summary["lines_scanned"] = len(lines)
+
+    counts: dict[str, int] = {}
+    recent: list[str] = []
+    for line in lines:
+        matched_any = False
+        for pat in GATEWAY_LOG_PATTERNS:
+            if pat.search(line):
+                matched_any = True
+                # Prefer human-readable signature labels over raw regex.
+                label = pat.pattern.replace(r"\s+", " ").replace("\\", "")
+                counts[label] = counts.get(label, 0) + 1
+        if not matched_any:
+            continue
+        if len(recent) < max_hits:
+            # Redact long host/query fragments; keep short diagnostic.
+            cleaned = re.sub(r"https?://\S+", "<url>", line)
+            cleaned = re.sub(r"\b[A-Za-z0-9_-]{24,}\b", "<id>", cleaned)
+            recent.append(cleaned[-240:])
+
+    summary["signature_counts"] = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    summary["hit_count"] = sum(counts.values())
+    summary["recent_hits"] = recent[-10:]
+    return summary
+
+
+def resolve_web_selection(config: dict[str, Any]) -> dict[str, str]:
+    web = config.get("web") if isinstance(config.get("web"), dict) else {}
+    backend = str(web.get("backend") or "").strip().lower()
+    search = str(web.get("search_backend") or "").strip().lower()
+    extract = str(web.get("extract_backend") or "").strip().lower()
+    return {
+        "backend": backend,
+        "search_backend": search,
+        "extract_backend": extract,
+        "effective_shared": backend or "(unset → autodetect)",
+    }
+
+
+def classify_overall(
+    selection: dict[str, str],
+    nous: dict[str, Any],
+    available: list[dict[str, Any]],
+    env_presence: dict[str, bool],
+) -> dict[str, Any]:
+    shared = selection["backend"]
+    pins = [p for p in (selection["search_backend"], selection["extract_backend"]) if p]
+    managed_pin = shared == NOUS_MANAGED or NOUS_MANAGED in pins
+    nous_ok = nous.get("status") == "ready"
+
+    if managed_pin and nous_ok:
+        status = "ready"
+        recommendation = "Managed Nous web selection with usable identity."
+    elif managed_pin and not nous_ok:
+        status = "needs_login_or_fallback"
+        alt = [a["backend"] for a in available]
+        if alt:
+            recommendation = (
+                f"web.backend is '{NOUS_MANAGED}' but Nous identity is {nous.get('status')}. "
+                f"Re-login with `hermes auth add nous`, or set a working backend "
+                f"(candidates: {', '.join(alt)}). "
+                f"Safe unattended fix: web-tools-health --set-backend {alt[0]}"
+            )
+        else:
+            recommendation = (
+                f"web.backend is '{NOUS_MANAGED}' but Nous identity is {nous.get('status')} "
+                "and no keyed backends are configured. Re-login with `hermes auth add nous`, "
+                "or clear the pin for autodetect/keyless: web-tools-health --set-backend auto"
+            )
+    elif shared and shared != NOUS_MANAGED:
+        # Explicit vendor pin
+        keyed = {a["backend"] for a in available}
+        if shared in keyed or (shared == "ddgs" and package_importable("ddgs")):
+            status = "ready"
+            recommendation = f"Explicit backend '{shared}' looks available."
+        else:
+            status = "misconfigured"
+            recommendation = (
+                f"Explicit backend '{shared}' has no detected credentials/package. "
+                "Set a ready backend or `auto`."
+            )
+    else:
+        # Unset / autodetect
+        if available:
+            status = "ready"
+            recommendation = (
+                "No strict Nous pin; autodetect should pick: "
+                + ", ".join(a["backend"] for a in available)
+            )
+        else:
+            status = "degraded_keyless_only"
+            recommendation = (
+                "No keyed web backends detected; runtime may rely on keyless rescue only. "
+                "Optional: add FIRECRAWL_API_KEY / TAVILY_API_KEY / BRAVE_SEARCH_API_KEY "
+                "or `hermes auth add nous` for managed web."
+            )
+
+    return {
+        "status": status,
+        "managed_nous_selected": managed_pin,
+        "nous_identity_status": nous.get("status"),
+        "openrouter_key_present": bool(env_presence.get("OPENROUTER_API_KEY")),
+        "recommendation": recommendation,
+        "fallback_candidates": [a["backend"] for a in available],
+    }
+
+
+def audit(
+    *,
+    hermes_home: Path,
+    scan_log: bool = True,
+    log_max_lines: int = 8000,
+    env: dict[str, str] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    _ = now  # reserved for future expiry checks
+    hermes_home = expand_path(hermes_home)
+    config_path = hermes_home / "config.yaml"
+    auth_path = hermes_home / "auth.json"
+    log_path = hermes_home / "logs" / "gateway.error.log"
+
+    config = load_yaml_mapping(config_path)
+    auth = read_json_object(auth_path)
+    selection = resolve_web_selection(config)
+    # Merge process env with optional override for tests.
+    env_presence = load_dotenv_keys(hermes_home)
+    if env is not None:
+        for k, v in env.items():
+            if k in env_presence or k in {n for keys in BACKEND_ENV_KEYS.values() for n in keys} or k in (
+                "NOUS_API_KEY",
+                "OPENROUTER_API_KEY",
+                "TOOL_GATEWAY_USER_TOKEN",
+            ):
+                env_presence[k] = isinstance(v, str) and len(v.strip()) > 0
+
+    nous = classify_nous_identity(auth)
+    available = list_available_backends(env_presence)
+    overall = classify_overall(selection, nous, available, env_presence)
+
+    log_summary = (
+        scan_gateway_log(log_path, max_lines=log_max_lines)
+        if scan_log
+        else {"skipped": True}
+    )
+
+    return {
+        "version": __version__,
+        "hermes_home": str(hermes_home),
+        "config_path": str(config_path),
+        "auth_path": str(auth_path),
+        "selection": selection,
+        "nous_identity": nous,
+        "available_backends": available,
+        "overall": overall,
+        "gateway_log": log_summary,
+        # Hard guarantee: never include raw secrets.
+        "secrets_redacted": True,
+    }
+
+
+def _set_web_backend_in_text(text: str, backend: str) -> tuple[str, str]:
+    """Return (new_text, action_description). Preserves comments/order."""
+    backend_norm = backend.strip().lower()
+    if backend_norm in {"", "auto", "autodetect", "unset", "none"}:
+        target_value = None  # remove pin
+        display = "auto (unset pin)"
+    else:
+        target_value = backend_norm
+        display = backend_norm
+
+    lines = text.splitlines(keepends=True)
+    web_start = None
+    for i, line in enumerate(lines):
+        if re.match(r"^web:\s*(#.*)?$", line):
+            web_start = i
+            break
+
+    if web_start is None:
+        # Append a web block at end.
+        if target_value is None:
+            return text, "no web block and target is auto — nothing to write"
+        suffix = "" if text.endswith("\n") or not text else "\n"
+        addition = f"{suffix}web:\n  backend: {target_value}\n"
+        return text + addition, f"appended web.backend={target_value}"
+
+    # Find extent of web block (until next top-level key).
+    web_end = len(lines)
+    for j in range(web_start + 1, len(lines)):
+        if lines[j] and not lines[j].startswith((" ", "\t", "#")) and not lines[j].isspace():
+            web_end = j
+            break
+
+    backend_line_idx = None
+    for j in range(web_start + 1, web_end):
+        if re.match(r"^\s+backend\s*:", lines[j]):
+            backend_line_idx = j
+            break
+
+    if target_value is None:
+        if backend_line_idx is None:
+            return text, "web.backend already unset"
+        del lines[backend_line_idx]
+        # If web block only had backend, leave empty web: or remove backend only.
+        return "".join(lines), "removed web.backend pin (autodetect)"
+
+    new_line = f"  backend: {target_value}\n"
+    if backend_line_idx is not None:
+        # Preserve line ending style roughly.
+        old = lines[backend_line_idx]
+        ending = "\n" if old.endswith("\n") else ""
+        indent_m = re.match(r"^(\s*)", old)
+        indent = indent_m.group(1) if indent_m else "  "
+        lines[backend_line_idx] = f"{indent}backend: {target_value}{ending}"
+        return "".join(lines), f"updated web.backend → {display}"
+    else:
+        # Insert after web:
+        lines.insert(web_start + 1, new_line)
+        return "".join(lines), f"inserted web.backend={display}"
+
+
+def apply_set_backend(
+    hermes_home: Path,
+    backend: str,
+    *,
+    dry_run: bool = False,
+    backup: bool = True,
+) -> dict[str, Any]:
+    config_path = expand_path(hermes_home) / "config.yaml"
+    if not config_path.is_file():
+        return {"ok": False, "error": f"missing config: {config_path}"}
+    original = config_path.read_text(encoding="utf-8", errors="replace")
+    new_text, action = _set_web_backend_in_text(original, backend)
+    result: dict[str, Any] = {
+        "ok": True,
+        "action": action,
+        "dry_run": dry_run,
+        "changed": new_text != original,
+        "config_path": str(config_path),
+        "backup_path": None,
+    }
+    if new_text == original:
+        return result
+    if dry_run:
+        return result
+    if backup:
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        backup_path = config_path.with_suffix(f".yaml.bak-web-tools-health-{stamp}")
+        shutil.copy2(config_path, backup_path)
+        result["backup_path"] = str(backup_path)
+    config_path.write_text(new_text, encoding="utf-8")
+    return result
+
+
+def format_human(report: dict[str, Any]) -> str:
+    lines: list[str] = []
+    o = report["overall"]
+    sel = report["selection"]
+    nous = report["nous_identity"]
+    lines.append(f"web-tools-health v{report['version']}")
+    lines.append(f"home: {report['hermes_home']}")
+    lines.append(
+        f"selection: backend={sel['backend'] or '(unset)'} "
+        f"search={sel['search_backend'] or '(inherit)'} "
+        f"extract={sel['extract_backend'] or '(inherit)'}"
+    )
+    lines.append(
+        f"nous: status={nous['status']} relogin_required={nous['relogin_required']} "
+        f"error_code={nous['last_auth_error_code'] or '-'} pool_entries={nous['pool_entries']}"
+    )
+    lines.append(f"overall: {o['status']}")
+    lines.append(f"recommendation: {o['recommendation']}")
+    if report["available_backends"]:
+        lines.append(
+            "available_backends: "
+            + ", ".join(
+                f"{a['backend']}({a['status']})" for a in report["available_backends"]
+            )
+        )
+    else:
+        lines.append("available_backends: (none keyed/package)")
+    log = report.get("gateway_log") or {}
+    if log.get("exists"):
+        lines.append(
+            f"gateway_log: hits={log.get('hit_count', 0)} scanned={log.get('lines_scanned', 0)}"
+        )
+        top = list((log.get("signature_counts") or {}).items())[:5]
+        for sig, n in top:
+            lines.append(f"  - {n}× {sig}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="web-tools-health",
+        description="Audit Hermes web tool backend vs Nous identity (secrets redacted).",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument(
+        "--hermes-home",
+        default=None,
+        help="HERMES_HOME override (default: $HERMES_HOME or ~/.hermes)",
+    )
+    p.add_argument("--json", action="store_true", help="Emit full JSON report")
+    p.add_argument(
+        "--no-log-scan",
+        action="store_true",
+        help="Skip gateway.error.log scan",
+    )
+    p.add_argument(
+        "--log-max-lines",
+        type=int,
+        default=8000,
+        help="Max tail lines to scan from gateway.error.log",
+    )
+    p.add_argument(
+        "--set-backend",
+        metavar="NAME",
+        help=(
+            "Rewrite web.backend in config.yaml. Use a vendor name, or "
+            "'auto'/'unset' to clear the pin for autodetect. Creates a .bak backup."
+        ),
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --set-backend: show action without writing",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    home = expand_path(args.hermes_home) if args.hermes_home else default_hermes_home()
+
+    mutation: dict[str, Any] | None = None
+    if args.set_backend is not None:
+        mutation = apply_set_backend(
+            home,
+            args.set_backend,
+            dry_run=args.dry_run,
+            backup=True,
+        )
+        if not mutation.get("ok"):
+            print(mutation.get("error") or "set-backend failed", file=sys.stderr)
+            return 2
+
+    report = audit(
+        hermes_home=home,
+        scan_log=not args.no_log_scan,
+        log_max_lines=max(100, int(args.log_max_lines)),
+    )
+    if mutation is not None:
+        report["mutation"] = mutation
+
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_human(report))
+        if mutation is not None:
+            print(
+                f"mutation: changed={mutation.get('changed')} dry_run={mutation.get('dry_run')} "
+                f"action={mutation.get('action')}"
+            )
+            if mutation.get("backup_path"):
+                print(f"backup: {mutation['backup_path']}")
+
+    status = report["overall"]["status"]
+    if status in {"needs_login_or_fallback", "misconfigured"}:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
