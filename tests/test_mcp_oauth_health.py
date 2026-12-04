@@ -245,4 +245,3 @@ def test_park_also_refreshable_and_named(tmp_path: Path):
     text = (home / "config.yaml").read_text(encoding="utf-8")
     assert "  canva:\n    url: https://mcp.canva.com/mcp\n    auth: oauth\n    enabled: false\n" in text
     assert "enabled: false" in text.split("vercel:")[1].split("canva:")[0] if "canva:" in text.split("vercel:")[1] else "enabled: false" in text.split("vercel:")[1]
-
