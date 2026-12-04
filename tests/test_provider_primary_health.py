@@ -127,13 +127,18 @@ def test_demote_to_fallback_rewrites_config(tmp_path: Path):
             "--json",
         ]
     )
-    # main prints JSON; re-run apply for real via apply_primary
+    # apply without hermes CLI (isolated temp home)
     action = module["apply_primary"](
-        home, model="grok-composer-2.5-fast", provider="xai-oauth", dry_run=False
+        home,
+        model="grok-composer-2.5-fast",
+        provider="xai-oauth",
+        dry_run=False,
+        prefer_hermes_cli=False,
     )
     assert action["ok"] is True
     assert action["verify_ok"] is True
     assert action["backup"] and Path(action["backup"]).is_file()
+    assert action["method"] in ("textual", "textual_after_cli_fail", "textual_verify_repair")
     sel = module["read_primary_selection"](home)
     assert sel.model == "grok-composer-2.5-fast"
     assert sel.provider == "xai-oauth"

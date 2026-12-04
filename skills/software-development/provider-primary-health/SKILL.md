@@ -48,7 +48,8 @@ Exit codes: `0` healthy / ok after demote / under threshold; `1` chronic_timeout
 
 ## Pitfalls
 - Demote does not delete Antigravity credentials; it only stops forcing a hanging primary.
-- Gateway may keep the old primary in memory until a natural reload — demote alone does not kill the live process.
+- Prefer `hermes config set` under the hood when available so the live gateway does not immediately rewrite a hand-edited `config.yaml` from memory.
+- Gateway may still keep the old primary in memory until a natural reload — demote alone does not kill the live process; do not `hermes gateway restart` from inside the supervised tree.
 - Thresholds default to 3 fallbacks or 5 timeout/stale hits in the window; noisy short windows can look healthy.
 - Telegram/Discord timeouts are ignored; only primary model/provider lines count.
 - `--force` is required to demote when under the chronic threshold.

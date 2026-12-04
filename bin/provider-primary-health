@@ -553,22 +553,49 @@ def _replace_model_keys(text: str, *, model: str | None, provider: str | None) -
     return joined
 
 
+def _hermes_config_set(key: str, value: str, *, hermes_home: Path) -> dict[str, Any]:
+    """Prefer official `hermes config set` so live gateway memory stays aligned."""
+    import shutil as _shutil
+    import subprocess
+
+    hermes_bin = _shutil.which("hermes")
+    if not hermes_bin:
+        return {"ok": False, "error": "hermes_not_on_path"}
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(hermes_home)
+    try:
+        proc = subprocess.run(
+            [hermes_bin, "config", "set", key, value],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"hermes_config_set_failed: {exc}"}
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    # hermes prints warnings to stdout; success marked with ✓ Set
+    ok = proc.returncode == 0 and ("✓ Set" in out or "Set " in out or f"{key} =" in out)
+    return {
+        "ok": ok,
+        "returncode": proc.returncode,
+        "output_tail": out[-400:],
+    }
+
+
 def apply_primary(
     hermes_home: Path,
     *,
     model: str,
     provider: str,
     dry_run: bool = False,
+    prefer_hermes_cli: bool = True,
 ) -> dict[str, Any]:
     cfg_path = hermes_home / "config.yaml"
     if not cfg_path.is_file():
         return {"ok": False, "error": f"missing config: {cfg_path}"}
     original = cfg_path.read_text(encoding="utf-8")
     updated = _replace_model_keys(original, model=model, provider=provider)
-    if updated == original:
-        # force rewrite even if visually same keys (value change might have failed)
-        # try a second pass: if default line exists with different value it's a bug
-        pass
     result: dict[str, Any] = {
         "ok": True,
         "dry_run": dry_run,
@@ -576,20 +603,46 @@ def apply_primary(
         "new_model": model,
         "new_provider": provider,
         "changed": updated != original,
+        "method": None,
     }
     if dry_run:
         result["backup"] = None
+        result["method"] = "dry_run"
         return result
     stamp = time.strftime("%Y%m%dT%H%M%S")
     backup = cfg_path.with_name(f"config.yaml.bak-provider-primary-health-{stamp}")
     shutil.copy2(cfg_path, backup)
-    cfg_path.write_text(updated, encoding="utf-8")
     result["backup"] = str(backup)
-    # verify
+
+    method = "textual"
+    if prefer_hermes_cli:
+        m1 = _hermes_config_set("model.default", model, hermes_home=hermes_home)
+        m2 = _hermes_config_set("model.provider", provider, hermes_home=hermes_home)
+        result["hermes_cli"] = {"model.default": m1, "model.provider": m2}
+        if m1.get("ok") and m2.get("ok"):
+            method = "hermes_config_set"
+        else:
+            # fall back to textual rewrite
+            cfg_path.write_text(updated, encoding="utf-8")
+            method = "textual_after_cli_fail"
+    else:
+        cfg_path.write_text(updated, encoding="utf-8")
+
+    result["method"] = method
+    # If CLI path left stale values, force textual
     sel = read_primary_selection(hermes_home)
+    if not (models_match(sel.model, model) and providers_match(sel.provider, provider)):
+        cfg_path.write_text(
+            _replace_model_keys(cfg_path.read_text(encoding="utf-8"), model=model, provider=provider),
+            encoding="utf-8",
+        )
+        result["method"] = "textual_verify_repair"
+        sel = read_primary_selection(hermes_home)
+
     result["verified_model"] = sel.model
     result["verified_provider"] = sel.provider
     result["verify_ok"] = models_match(sel.model, model) and providers_match(sel.provider, provider)
+    result["changed"] = cfg_path.read_text(encoding="utf-8") != original
     return result
 
 
