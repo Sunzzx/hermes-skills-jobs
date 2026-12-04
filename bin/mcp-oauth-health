@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Audit Hermes MCP OAuth readiness without printing secrets."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+TOKEN_SUFFIX = ".json"
+CLIENT_SUFFIX = ".client.json"
+META_SUFFIX = ".meta.json"
+LOCK_SUFFIX = ".json.refresh.lock"
+
+# Access-token expiry skew: treat as expired this many seconds early.
+DEFAULT_SKEW_SECONDS = 120
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def default_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return expand_path(env)
+    return expand_path(Path.home() / ".hermes")
+
+
+def load_yaml_mapping(path: Path) -> dict[str, Any]:
+    """Load a YAML mapping with PyYAML if present, else a tiny subset parser."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        return _minimal_mcp_servers_from_yaml(text)
+    except Exception:
+        return {}
+
+
+def _minimal_mcp_servers_from_yaml(text: str) -> dict[str, Any]:
+    """Best-effort extraction of top-level mcp_servers when PyYAML is missing."""
+    lines = text.splitlines()
+    servers: dict[str, Any] = {}
+    in_block = False
+    current: str | None = None
+    current_conf: dict[str, Any] = {}
+
+    def flush() -> None:
+        nonlocal current, current_conf
+        if current is not None:
+            servers[current] = dict(current_conf)
+        current = None
+        current_conf = {}
+
+    for raw in lines:
+        if not in_block:
+            if raw.startswith("mcp_servers:"):
+                in_block = True
+            continue
+        if raw and not raw.startswith(" ") and not raw.startswith("\t") and not raw.startswith("#"):
+            flush()
+            break
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 2 and stripped.endswith(":") and " " not in stripped[:-1]:
+            flush()
+            current = stripped[:-1]
+            current_conf = {}
+            continue
+        if current is None:
+            continue
+        if indent >= 4 and ":" in stripped:
+            key, _, value = stripped.partition(":")
+            key = key.strip()
+            value = value.strip().strip("'\"")
+            if value == "":
+                continue
+            if value.lower() in {"true", "false"}:
+                current_conf[key] = value.lower() == "true"
+            else:
+                current_conf[key] = value
+    flush()
+    return {"mcp_servers": servers} if servers else {}
+
+
+def read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def token_presence(data: dict[str, Any] | None) -> dict[str, bool]:
+    if not data:
+        return {
+            "has_access_token": False,
+            "has_refresh_token": False,
+            "has_expires_at": False,
+        }
+    access = data.get("access_token")
+    refresh = data.get("refresh_token")
+    return {
+        "has_access_token": isinstance(access, str) and len(access) > 0,
+        "has_refresh_token": isinstance(refresh, str) and len(refresh) > 0,
+        "has_expires_at": isinstance(data.get("expires_at"), (int, float)),
+    }
+
+
+def classify_token_freshness(
+    data: dict[str, Any] | None,
+    *,
+    now: float,
+    skew_seconds: float = DEFAULT_SKEW_SECONDS,
+) -> str:
+    """Return access_valid | access_expired | missing."""
+    if not data:
+        return "missing"
+    presence = token_presence(data)
+    if not presence["has_access_token"] and not presence["has_refresh_token"]:
+        return "missing"
+    exp = data.get("expires_at")
+    if isinstance(exp, (int, float)):
+        if float(exp) <= now + skew_seconds:
+            return "access_expired"
+        return "access_valid"
+    # No expires_at: treat access token as present/unknown-valid.
+    if presence["has_access_token"]:
+        return "access_valid"
+    if presence["has_refresh_token"]:
+        return "access_expired"
+    return "missing"
+
+
+def server_transport(conf: dict[str, Any]) -> str:
+    if conf.get("command"):
+        return "stdio"
+    if conf.get("url"):
+        return "http"
+    return "unknown"
+
+
+def expects_oauth(conf: dict[str, Any]) -> bool:
+    auth = conf.get("auth")
+    if isinstance(auth, str) and auth.lower() == "oauth":
+        return True
+    if isinstance(auth, dict) and str(auth.get("type", "")).lower() == "oauth":
+        return True
+    return False
+
+
+def list_token_artifacts(token_dir: Path) -> dict[str, dict[str, Any]]:
+    """Index mcp-tokens artifacts by server name (no secret values retained)."""
+    index: dict[str, dict[str, Any]] = {}
+    if not token_dir.exists():
+        return index
+
+    for entry in sorted(token_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        name = entry.name
+        if name.endswith(LOCK_SUFFIX):
+            server = name[: -len(LOCK_SUFFIX)]
+            bucket = index.setdefault(server, {})
+            try:
+                size = entry.stat().st_size
+                mtime = entry.stat().st_mtime
+            except OSError:
+                size, mtime = -1, 0.0
+            bucket["lock_path"] = str(entry)
+            bucket["lock_size"] = size
+            bucket["lock_mtime"] = mtime
+            continue
+        if name.endswith(CLIENT_SUFFIX):
+            server = name[: -len(CLIENT_SUFFIX)]
+            bucket = index.setdefault(server, {})
+            bucket["client_path"] = str(entry)
+            bucket["has_client"] = True
+            continue
+        if name.endswith(META_SUFFIX):
+            server = name[: -len(META_SUFFIX)]
+            bucket = index.setdefault(server, {})
+            bucket["meta_path"] = str(entry)
+            bucket["has_meta"] = True
+            continue
+        if name.endswith(TOKEN_SUFFIX) and not name.endswith(CLIENT_SUFFIX) and not name.endswith(META_SUFFIX):
+            server = name[: -len(TOKEN_SUFFIX)]
+            bucket = index.setdefault(server, {})
+            bucket["token_path"] = str(entry)
+            data = read_json_object(entry)
+            presence = token_presence(data)
+            bucket.update(presence)
+            if data and isinstance(data.get("expires_at"), (int, float)):
+                bucket["expires_at"] = float(data["expires_at"])
+            bucket["_token_data"] = data  # internal only; stripped before emit
+    return index
+
+
+def classify_server(
+    name: str,
+    conf: dict[str, Any],
+    artifacts: dict[str, Any],
+    *,
+    now: float,
+    skew_seconds: float,
+) -> dict[str, Any]:
+    enabled = conf.get("enabled", True)
+    if enabled is False:
+        status = "disabled"
+    else:
+        status = "unknown"
+
+    transport = server_transport(conf)
+    oauth = expects_oauth(conf)
+    token_data = artifacts.get("_token_data")
+    freshness = classify_token_freshness(token_data, now=now, skew_seconds=skew_seconds)
+    has_client = bool(artifacts.get("has_client"))
+    has_lock = "lock_path" in artifacts
+    lock_stale = False
+    if has_lock:
+        # Empty lock or older than 1 hour is considered stale residue.
+        size = artifacts.get("lock_size", 0)
+        mtime = float(artifacts.get("lock_mtime") or 0)
+        lock_stale = size == 0 or (mtime and now - mtime > 3600)
+
+    recommendation = ""
+    if not enabled:
+        status = "disabled"
+        recommendation = "Server disabled in config; no action."
+    elif transport == "stdio":
+        status = "stdio_local"
+        recommendation = "Local stdio MCP; OAuth token cache not required."
+    elif oauth:
+        if freshness == "access_valid":
+            status = "ready"
+            recommendation = "Access token present and not expired."
+        elif freshness == "access_expired" and token_presence(token_data)["has_refresh_token"]:
+            status = "refreshable"
+            recommendation = (
+                "Access token expired but refresh_token is present; "
+                "gateway should refresh on next interactive/capable connect. "
+                f"If refresh fails, run: hermes mcp login {name}"
+            )
+        elif freshness == "access_expired":
+            status = "needs_login"
+            recommendation = f"Expired access token without refresh. Run: hermes mcp login {name}"
+        elif has_client and freshness == "missing":
+            status = "needs_login"
+            recommendation = (
+                f"OAuth client registered but no tokens cached. "
+                f"Run interactively: hermes mcp login {name}"
+            )
+        else:
+            status = "needs_login"
+            recommendation = f"No OAuth tokens. Run interactively: hermes mcp login {name}"
+    else:
+        # HTTP without explicit oauth auth.
+        if freshness == "access_valid":
+            status = "ready"
+            recommendation = "HTTP MCP with cached tokens."
+        elif has_client or freshness != "missing":
+            status = "needs_login"
+            recommendation = f"Partial OAuth artifacts without valid access. Consider: hermes mcp login {name}"
+        else:
+            status = "http_no_oauth"
+            recommendation = "HTTP MCP without auth=oauth; token cache optional."
+
+    if has_lock and lock_stale and status in {"needs_login", "refreshable"}:
+        recommendation += " Stale refresh lock present; clear with --clear-stale-locks."
+
+    record = {
+        "name": name,
+        "enabled": bool(enabled),
+        "transport": transport,
+        "expects_oauth": oauth,
+        "status": status,
+        "token_freshness": freshness,
+        "has_client": has_client,
+        "has_meta": bool(artifacts.get("has_meta")),
+        "has_access_token": bool(artifacts.get("has_access_token")),
+        "has_refresh_token": bool(artifacts.get("has_refresh_token")),
+        "has_lock": has_lock,
+        "lock_stale": lock_stale,
+        "recommendation": recommendation,
+    }
+    if "expires_at" in artifacts:
+        exp = float(artifacts["expires_at"])
+        record["expires_at"] = exp
+        record["expires_in_seconds"] = int(exp - now)
+    return record
+
+
+def audit(
+    *,
+    hermes_home: Path | None = None,
+    config_path: Path | None = None,
+    token_dir: Path | None = None,
+    now: float | None = None,
+    skew_seconds: float = DEFAULT_SKEW_SECONDS,
+) -> dict[str, Any]:
+    home = expand_path(hermes_home) if hermes_home else default_hermes_home()
+    cfg_path = expand_path(config_path) if config_path else home / "config.yaml"
+    tokens = expand_path(token_dir) if token_dir else home / "mcp-tokens"
+    clock = time.time() if now is None else float(now)
+
+    servers_conf: dict[str, Any] = {}
+    config_error = None
+    if cfg_path.exists():
+        try:
+            loaded = load_yaml_mapping(cfg_path)
+            raw = loaded.get("mcp_servers") or {}
+            if isinstance(raw, dict):
+                servers_conf = {
+                    str(name): (value if isinstance(value, dict) else {})
+                    for name, value in raw.items()
+                }
+        except Exception as exc:  # pragma: no cover - defensive
+            config_error = str(exc)
+    else:
+        config_error = f"missing config: {cfg_path}"
+
+    artifacts = list_token_artifacts(tokens)
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for name, conf in sorted(servers_conf.items()):
+        seen.add(name)
+        art = artifacts.get(name, {})
+        findings.append(
+            classify_server(name, conf, art, now=clock, skew_seconds=skew_seconds)
+        )
+
+    orphans: list[dict[str, Any]] = []
+    for name, art in sorted(artifacts.items()):
+        if name in seen:
+            continue
+        orphans.append(
+            {
+                "name": name,
+                "has_client": bool(art.get("has_client")),
+                "has_access_token": bool(art.get("has_access_token")),
+                "has_refresh_token": bool(art.get("has_refresh_token")),
+                "has_lock": "lock_path" in art,
+                "status": "orphan_tokens",
+                "recommendation": "Token artifacts exist for a server not listed in mcp_servers.",
+            }
+        )
+
+    # Strip internal token payloads if any leaked into findings path (should not).
+    for item in findings:
+        item.pop("_token_data", None)
+
+    counts: dict[str, int] = {}
+    for item in findings:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+
+    needs_login = [f["name"] for f in findings if f["status"] == "needs_login" and f["enabled"]]
+    refreshable = [f["name"] for f in findings if f["status"] == "refreshable" and f["enabled"]]
+    stale_locks = [
+        f["name"]
+        for f in findings
+        if f.get("lock_stale")
+    ] + [o["name"] for o in orphans if o.get("has_lock")]
+
+    login_commands = [f"hermes mcp login {name}" for name in needs_login]
+
+    return {
+        "version": __version__,
+        "hermes_home": str(home),
+        "config_path": str(cfg_path),
+        "token_dir": str(tokens),
+        "checked_at": clock,
+        "config_error": config_error,
+        "servers": findings,
+        "orphans": orphans,
+        "summary": {
+            "configured_servers": len(findings),
+            "status_counts": counts,
+            "needs_login": needs_login,
+            "refreshable": refreshable,
+            "stale_lock_servers": sorted(set(stale_locks)),
+            "orphan_server_count": len(orphans),
+            "login_commands": login_commands,
+        },
+    }
+
+
+def clear_stale_locks(
+    report: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Remove empty or aged .json.refresh.lock files under token_dir."""
+    token_dir = Path(report["token_dir"])
+    clock = time.time() if now is None else float(now)
+    actions: list[dict[str, Any]] = []
+    if not token_dir.exists():
+        return actions
+    for entry in sorted(token_dir.iterdir()):
+        if not entry.is_file() or not entry.name.endswith(LOCK_SUFFIX):
+            continue
+        try:
+            st = entry.stat()
+        except OSError as exc:
+            actions.append({"path": str(entry), "removed": False, "error": str(exc)})
+            continue
+        stale = st.st_size == 0 or (clock - st.st_mtime > 3600)
+        if not stale:
+            continue
+        action = {
+            "path": str(entry),
+            "size": st.st_size,
+            "age_seconds": int(clock - st.st_mtime),
+            "dry_run": dry_run,
+            "removed": False,
+        }
+        if not dry_run:
+            try:
+                entry.unlink()
+                action["removed"] = True
+            except OSError as exc:
+                action["error"] = str(exc)
+        else:
+            action["removed"] = False
+        actions.append(action)
+    return actions
+
+
+def format_text(report: dict[str, Any], lock_actions: list[dict[str, Any]] | None = None) -> str:
+    lines: list[str] = []
+    summary = report["summary"]
+    lines.append(
+        f"mcp-oauth-health v{report['version']} — "
+        f"{summary['configured_servers']} servers, "
+        f"{len(summary['needs_login'])} need login, "
+        f"{len(summary['refreshable'])} refreshable"
+    )
+    if report.get("config_error"):
+        lines.append(f"config: {report['config_error']}")
+    counts = summary.get("status_counts") or {}
+    if counts:
+        parts = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        lines.append(f"status: {parts}")
+    lines.append("")
+    for server in report["servers"]:
+        flag = {
+            "ready": "OK",
+            "stdio_local": "STDIO",
+            "disabled": "OFF",
+            "refreshable": "REFRESH",
+            "needs_login": "LOGIN",
+            "http_no_oauth": "HTTP",
+        }.get(server["status"], server["status"].upper())
+        exp = ""
+        if "expires_in_seconds" in server:
+            exp = f" exp_in={server['expires_in_seconds']}s"
+        lines.append(
+            f"[{flag}] {server['name']} transport={server['transport']} "
+            f"oauth={server['expects_oauth']}{exp}"
+        )
+        lines.append(f"  {server['recommendation']}")
+    if report["orphans"]:
+        lines.append("")
+        lines.append("orphan token artifacts:")
+        for orphan in report["orphans"]:
+            lines.append(f"  - {orphan['name']}: {orphan['recommendation']}")
+    if summary["login_commands"]:
+        lines.append("")
+        lines.append("interactive login commands:")
+        for cmd in summary["login_commands"]:
+            lines.append(f"  {cmd}")
+    if lock_actions is not None:
+        lines.append("")
+        lines.append(f"stale lock actions: {len(lock_actions)}")
+        for action in lock_actions:
+            state = "removed" if action.get("removed") else ("would_remove" if action.get("dry_run") else "kept")
+            lines.append(f"  {state}: {action['path']}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--hermes-home", type=Path, default=None, help="Override HERMES_HOME")
+    parser.add_argument("--config", type=Path, default=None, help="Path to config.yaml")
+    parser.add_argument("--token-dir", type=Path, default=None, help="Path to mcp-tokens directory")
+    parser.add_argument("--skew-seconds", type=float, default=DEFAULT_SKEW_SECONDS)
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    parser.add_argument(
+        "--clear-stale-locks",
+        action="store_true",
+        help="Delete empty or >1h-old *.json.refresh.lock files",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --clear-stale-locks, report only",
+    )
+    args = parser.parse_args(argv)
+
+    report = audit(
+        hermes_home=args.hermes_home,
+        config_path=args.config,
+        token_dir=args.token_dir,
+        skew_seconds=args.skew_seconds,
+    )
+    lock_actions: list[dict[str, Any]] | None = None
+    if args.clear_stale_locks:
+        lock_actions = clear_stale_locks(report, dry_run=args.dry_run)
+        report["lock_actions"] = lock_actions
+
+    if args.json:
+        # Ensure no accidental secret fields.
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_text(report, lock_actions))
+
+    needs = report["summary"]["needs_login"]
+    return 1 if needs else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
