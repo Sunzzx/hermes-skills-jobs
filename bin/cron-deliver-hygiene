@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Audit/fix invalid Hermes cron ``deliver`` tokens that cause delivery_failed spam.
+
+``deliver=silent`` is not a Hermes delivery target. The scheduler only treats
+``local`` as the intentional no-external-delivery mode (see
+cron/scheduler_delivery.py: ``deliver_value == \"local\"`` returns None and is
+not an error). Jobs set to ``silent`` (or other aliases) log:
+
+  no delivery target resolved for deliver=silent
+
+and flip ``last_status`` to ``delivery_failed`` even when the script succeeded.
+
+This tool:
+  * scans ``$HERMES_HOME/cron/jobs.json``
+  * classifies deliver / failure_deliver tokens
+  * optionally rewrites invalid tokens to ``local`` with a timestamped backup
+  * clears sticky delivery_failed flags that were caused only by the bad token
+
+Never prints secrets. Exit codes:
+  0  clean / fixed successfully
+  1  invalid tokens remain (report-only) or fix incomplete
+  2  jobs.json missing / unreadable / write failed
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+# Tokens that operators commonly intend as "do not message me" but Hermes does
+# not resolve. Canonical silent mode is ``local``.
+INVALID_SILENT_ALIASES = frozenset(
+    {
+        "silent",
+        "none",
+        "null",
+        "off",
+        "false",
+        "0",
+        "no",
+        "quiet",
+        "suppress",
+        "devnull",
+        "/dev/null",
+    }
+)
+
+CANONICAL_LOCAL = "local"
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def default_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return expand_path(env)
+    return expand_path(Path.home() / ".hermes")
+
+
+def jobs_path(hermes_home: Path) -> Path:
+    return hermes_home / "cron" / "jobs.json"
+
+
+def _normalize_token(value: Any) -> str | None:
+    """Return a single lowercased deliver token, or None if absent/empty list."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        parts = [str(p).strip() for p in value if str(p).strip()]
+        if not parts:
+            return None
+        # multi-target: only flag if every part is an invalid alias
+        if all(p.lower() in INVALID_SILENT_ALIASES for p in parts):
+            return parts[0].lower()
+        return ",".join(parts)
+    s = str(value).strip()
+    return s if s else None
+
+
+def is_invalid_silent_alias(value: Any) -> bool:
+    tok = _normalize_token(value)
+    if tok is None:
+        return False
+    if "," in tok:
+        return False  # mixed multi-target left alone
+    return tok.lower() in INVALID_SILENT_ALIASES
+
+
+def classify_job(job: dict) -> dict[str, Any]:
+    jid = str(job.get("id") or "")
+    name = str(job.get("name") or jid or "?")
+    deliver = job.get("deliver")
+    failure_deliver = job.get("failure_deliver")
+    deliver_bad = is_invalid_silent_alias(deliver)
+    failure_bad = is_invalid_silent_alias(failure_deliver)
+    sticky = (
+        str(job.get("last_status") or "") == "delivery_failed"
+        and "no delivery target resolved" in str(job.get("last_delivery_error") or "")
+    )
+    return {
+        "id": jid,
+        "name": name,
+        "enabled": bool(job.get("enabled", True)),
+        "deliver": deliver,
+        "failure_deliver": failure_deliver,
+        "deliver_invalid": deliver_bad,
+        "failure_deliver_invalid": failure_bad,
+        "needs_fix": deliver_bad or failure_bad,
+        "sticky_delivery_failed": sticky,
+        "last_status": job.get("last_status"),
+        "last_delivery_error": job.get("last_delivery_error"),
+        "script": job.get("script"),
+        "no_agent": job.get("no_agent"),
+    }
+
+
+def load_jobs(path: Path) -> tuple[dict[str, Any], list[dict]]:
+    raw = path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if isinstance(data, list):
+        return {"jobs": data}, data
+    if not isinstance(data, dict):
+        raise ValueError(f"jobs.json root must be object or array, got {type(data).__name__}")
+    jobs = data.get("jobs")
+    if not isinstance(jobs, list):
+        raise ValueError("jobs.json missing jobs array")
+    return data, jobs
+
+
+def audit(hermes_home: Path | None = None, jobs_file: Path | None = None) -> dict[str, Any]:
+    home = expand_path(hermes_home) if hermes_home else default_hermes_home()
+    path = expand_path(jobs_file) if jobs_file else jobs_path(home)
+    report: dict[str, Any] = {
+        "checked_at": time.time(),
+        "version": __version__,
+        "hermes_home": str(home),
+        "jobs_path": str(path),
+        "jobs_exists": path.is_file(),
+        "invalid_aliases": sorted(INVALID_SILENT_ALIASES),
+        "canonical_local": CANONICAL_LOCAL,
+        "jobs": [],
+        "invalid": [],
+        "sticky_only": [],
+        "summary": {},
+        "overall": {},
+        "secrets_redacted": True,
+    }
+    if not path.is_file():
+        report["overall"] = {
+            "status": "missing_jobs_file",
+            "message": f"jobs.json not found at {path}",
+            "recommend": "create_or_point_hermes_home",
+        }
+        report["summary"] = {"total": 0, "invalid": 0, "sticky_only": 0}
+        return report
+
+    try:
+        _data, jobs = load_jobs(path)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        report["overall"] = {
+            "status": "unreadable",
+            "message": str(exc),
+            "recommend": "repair_jobs_json",
+        }
+        report["summary"] = {"total": 0, "invalid": 0, "sticky_only": 0}
+        report["error"] = str(exc)
+        return report
+
+    classified = [classify_job(j) for j in jobs if isinstance(j, dict)]
+    invalid = [c for c in classified if c["needs_fix"]]
+    sticky_only = [
+        c for c in classified if c["sticky_delivery_failed"] and not c["needs_fix"]
+    ]
+    report["jobs"] = classified
+    report["invalid"] = invalid
+    report["sticky_only"] = sticky_only
+    report["summary"] = {
+        "total": len(classified),
+        "invalid": len(invalid),
+        "sticky_only": len(sticky_only),
+        "enabled_invalid": sum(1 for c in invalid if c["enabled"]),
+    }
+    if invalid:
+        report["overall"] = {
+            "status": "invalid_deliver_tokens",
+            "message": (
+                f"{len(invalid)} job(s) use non-resolvable deliver aliases "
+                f"(e.g. silent). Rewrite to '{CANONICAL_LOCAL}'."
+            ),
+            "recommend": "apply_fix",
+        }
+    elif sticky_only:
+        report["overall"] = {
+            "status": "sticky_delivery_failed",
+            "message": (
+                f"{len(sticky_only)} job(s) still show delivery_failed from a prior "
+                "unresolved deliver token; clear sticky flags with --fix."
+            ),
+            "recommend": "clear_sticky",
+        }
+    else:
+        report["overall"] = {
+            "status": "clean",
+            "message": "All cron deliver tokens resolve (or use local).",
+            "recommend": "none",
+        }
+    return report
+
+
+def _clear_sticky_delivery_fields(job: dict) -> bool:
+    """Clear delivery_failed state caused solely by unresolved deliver target."""
+    changed = False
+    err = str(job.get("last_delivery_error") or "")
+    if job.get("last_status") == "delivery_failed" and "no delivery target resolved" in err:
+        job["last_status"] = "ok"
+        changed = True
+    if job.get("last_delivery_error") and "no delivery target resolved" in str(
+        job.get("last_delivery_error")
+    ):
+        job["last_delivery_error"] = None
+        changed = True
+    if job.get("last_delivery_reached_none") is True:
+        job["last_delivery_reached_none"] = False
+        changed = True
+    # Mark as intentionally silent so bookkeeping treats it as a quiet success.
+    if job.get("last_run_silent") is False and (
+        is_invalid_silent_alias(job.get("deliver"))
+        or str(job.get("deliver") or "").lower() == CANONICAL_LOCAL
+        or job.get("last_status") == "ok"
+    ):
+        # Only set when we touched delivery fields this pass.
+        if changed:
+            job["last_run_silent"] = True
+    return changed
+
+
+def apply_fix(
+    hermes_home: Path | None = None,
+    jobs_file: Path | None = None,
+    *,
+    dry_run: bool = False,
+    clear_sticky: bool = True,
+) -> dict[str, Any]:
+    home = expand_path(hermes_home) if hermes_home else default_hermes_home()
+    path = expand_path(jobs_file) if jobs_file else jobs_path(home)
+    before = audit(hermes_home=home, jobs_file=path)
+    result: dict[str, Any] = {
+        "ok": False,
+        "dry_run": dry_run,
+        "jobs_path": str(path),
+        "backup": None,
+        "rewrites": [],
+        "sticky_cleared": [],
+        "before_status": before.get("overall", {}).get("status"),
+        "after_status": None,
+        "verify_ok": False,
+    }
+    if not path.is_file():
+        result["error"] = f"jobs.json not found: {path}"
+        return result
+
+    try:
+        data, jobs = load_jobs(path)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        result["error"] = str(exc)
+        return result
+
+    new_data = deepcopy(data)
+    new_jobs = new_data["jobs"] if isinstance(new_data, dict) else new_data
+    rewrites: list[dict[str, str]] = []
+    sticky_cleared: list[str] = []
+
+    for job in new_jobs:
+        if not isinstance(job, dict):
+            continue
+        jid = str(job.get("id") or job.get("name") or "?")
+        if is_invalid_silent_alias(job.get("deliver")):
+            old = job.get("deliver")
+            job["deliver"] = CANONICAL_LOCAL
+            rewrites.append(
+                {
+                    "id": jid,
+                    "field": "deliver",
+                    "from": str(old),
+                    "to": CANONICAL_LOCAL,
+                }
+            )
+        if is_invalid_silent_alias(job.get("failure_deliver")):
+            old = job.get("failure_deliver")
+            job["failure_deliver"] = CANONICAL_LOCAL
+            rewrites.append(
+                {
+                    "id": jid,
+                    "field": "failure_deliver",
+                    "from": str(old),
+                    "to": CANONICAL_LOCAL,
+                }
+            )
+        if clear_sticky and _clear_sticky_delivery_fields(job):
+            sticky_cleared.append(jid)
+
+    result["rewrites"] = rewrites
+    result["sticky_cleared"] = sticky_cleared
+
+    if dry_run:
+        result["ok"] = True
+        result["after_status"] = (
+            "would_fix" if rewrites or sticky_cleared else before.get("overall", {}).get("status")
+        )
+        result["verify_ok"] = not any(
+            is_invalid_silent_alias(j.get("deliver"))
+            or is_invalid_silent_alias(j.get("failure_deliver"))
+            for j in new_jobs
+            if isinstance(j, dict)
+        )
+        return result
+
+    if not rewrites and not sticky_cleared:
+        result["ok"] = True
+        result["after_status"] = before.get("overall", {}).get("status")
+        result["verify_ok"] = before.get("overall", {}).get("status") in {
+            "clean",
+            "sticky_delivery_failed",
+        } or before.get("summary", {}).get("invalid", 0) == 0
+        # if already clean
+        if before.get("overall", {}).get("status") == "clean":
+            result["verify_ok"] = True
+        return result
+
+    ts = datetime.now(timezone.utc).astimezone().strftime("%Y%m%dT%H%M%S")
+    backup = path.with_name(path.name + f".bak-cron-deliver-hygiene-{ts}")
+    try:
+        shutil.copy2(path, backup)
+        if isinstance(new_data, dict):
+            new_data["updated_at"] = datetime.now(timezone.utc).astimezone().isoformat()
+        path.write_text(json.dumps(new_data, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        result["error"] = str(exc)
+        result["backup"] = str(backup) if backup.exists() else None
+        return result
+
+    result["backup"] = str(backup)
+    after = audit(hermes_home=home, jobs_file=path)
+    result["after_status"] = after.get("overall", {}).get("status")
+    result["verify_ok"] = after.get("summary", {}).get("invalid", 0) == 0
+    result["ok"] = bool(result["verify_ok"])
+    result["after_summary"] = after.get("summary")
+    return result
+
+
+def _print_human(report: dict[str, Any], action: dict[str, Any] | None = None) -> None:
+    overall = report.get("overall") or {}
+    summary = report.get("summary") or {}
+    print(f"cron-deliver-hygiene v{__version__}")
+    print(f"jobs: {report.get('jobs_path')}")
+    print(
+        f"status: {overall.get('status')}  "
+        f"total={summary.get('total', 0)} invalid={summary.get('invalid', 0)} "
+        f"sticky_only={summary.get('sticky_only', 0)}"
+    )
+    if overall.get("message"):
+        print(f"message: {overall['message']}")
+    for item in report.get("invalid") or []:
+        print(
+            f"  - {item.get('name')} ({item.get('id')}): "
+            f"deliver={item.get('deliver')!r} "
+            f"failure_deliver={item.get('failure_deliver')!r}"
+        )
+    if action:
+        print(
+            f"action: ok={action.get('ok')} dry_run={action.get('dry_run')} "
+            f"rewrites={len(action.get('rewrites') or [])} "
+            f"sticky_cleared={len(action.get('sticky_cleared') or [])} "
+            f"verify_ok={action.get('verify_ok')}"
+        )
+        if action.get("backup"):
+            print(f"backup: {action['backup']}")
+        for rw in action.get("rewrites") or []:
+            print(
+                f"  rewrite {rw.get('id')} {rw.get('field')}: "
+                f"{rw.get('from')!r} -> {rw.get('to')!r}"
+            )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Audit/fix invalid Hermes cron deliver tokens (silent→local)."
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--hermes-home", default=None, help="HERMES_HOME (default ~/.hermes)")
+    p.add_argument("--jobs-file", default=None, help="Override path to jobs.json")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON")
+    p.add_argument(
+        "--fix",
+        action="store_true",
+        help="Rewrite invalid deliver aliases to local and clear sticky delivery_failed flags",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --fix: show rewrites without writing",
+    )
+    p.add_argument(
+        "--no-clear-sticky",
+        action="store_true",
+        help="With --fix: do not clear last_status/delivery_error fields",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    home = expand_path(args.hermes_home) if args.hermes_home else default_hermes_home()
+    jobs_file = expand_path(args.jobs_file) if args.jobs_file else None
+    report = audit(hermes_home=home, jobs_file=jobs_file)
+    action = None
+    if args.fix or args.dry_run:
+        # --dry-run previews (alone or with --fix). --fix without --dry-run writes.
+        do_dry = bool(args.dry_run)
+        action = apply_fix(
+            hermes_home=home,
+            jobs_file=jobs_file,
+            dry_run=do_dry,
+            clear_sticky=not args.no_clear_sticky,
+        )
+        # Re-audit after real fix
+        if action.get("ok") and not action.get("dry_run"):
+            report = audit(hermes_home=home, jobs_file=jobs_file)
+        report["action"] = action
+
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        _print_human(report, action)
+
+    status = (report.get("overall") or {}).get("status")
+    if status in {"missing_jobs_file", "unreadable"}:
+        return 2
+    if action is not None:
+        if not action.get("ok"):
+            return 2 if action.get("error") else 1
+        if action.get("verify_ok"):
+            return 0
+        return 1
+    if status == "clean":
+        return 0
+    if status in {"invalid_deliver_tokens", "sticky_delivery_failed"}:
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
