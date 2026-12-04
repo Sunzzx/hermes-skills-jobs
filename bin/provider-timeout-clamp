@@ -1,0 +1,1019 @@
+#!/usr/bin/env python3
+"""Clamp hanging Hermes provider timeouts to cut the 45–70s fallback tax.
+
+When a primary (e.g. antigravity-oauth / gemini-4-hydrogen-medium) chronically
+stale-kills before fallback_providers fire, demoting the primary can be undone
+by the live gateway rewriting config.yaml from memory. Clamping
+providers.<name>.request_timeout_seconds and stale_timeout_seconds still works
+while that primary stays selected: fallback fires after ~N seconds instead of 45–70.
+
+Report-only by default. Optional --apply writes a timestamped backup and clamps
+the selected (or --provider) timeouts. Never prints tokens or API keys.
+
+Exit codes:
+  0  healthy / ok_after_clamp / already_clamped / under threshold
+  1  needs_clamp (chronic + high timeouts; action required)
+  2  misconfigured
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+STATE_FILENAME = "PROVIDER_TIMEOUT_CLAMP.json"
+
+TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+FALLBACK_RE = re.compile(
+    r"Model fallback:\s*(?P<from_model>\S+)\s+via\s+(?P<from_provider>\S+)\s+"
+    r"could not respond\s*\((?P<reason>.*)\)\s*;\s*using\s+"
+    r"(?P<to_model>\S+)\s+via\s+(?P<to_provider>\S+)",
+    re.I,
+)
+TIMEOUT_RE = re.compile(
+    r"error_type=TimeoutError.*?provider=(?P<provider>\S+)\s+.*?model=(?P<model>\S+)",
+    re.I,
+)
+STALE_RE = re.compile(
+    r"stale_call_kill.*?provider=(?P<provider>\S+)\s+.*?model=(?P<model>\S+)",
+    re.I,
+)
+THRESHOLD_RE = re.compile(r"threshold[:\s]+(?P<sec>\d+)s", re.I)
+TIMED_AFTER_RE = re.compile(r"timed out after (?P<sec>\d+)s", re.I)
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def default_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return expand_path(env)
+    return expand_path(Path.home() / ".hermes")
+
+
+def models_match(a: str | None, b: str | None) -> bool:
+    if a is None or b is None:
+        return False
+    return a.strip().lower() == b.strip().lower()
+
+
+def providers_match(a: str | None, b: str | None) -> bool:
+    if a is None or b is None:
+        return False
+    return a.strip().lower().rstrip("/") == b.strip().lower().rstrip("/")
+
+
+@dataclass
+class ProviderTimeouts:
+    provider: str
+    request_timeout_seconds: int | None = None
+    stale_timeout_seconds: int | None = None
+    present: bool = False
+    block_start_line: int | None = None
+
+
+@dataclass
+class PrimarySelection:
+    model: str | None = None
+    provider: str | None = None
+    fallbacks: list[dict[str, Any]] = field(default_factory=list)
+    config_path: str = ""
+
+
+def _strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def read_primary_selection(hermes_home: Path) -> PrimarySelection:
+    cfg_path = hermes_home / "config.yaml"
+    sel = PrimarySelection(config_path=str(cfg_path))
+    if not cfg_path.is_file():
+        return sel
+    text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    in_model = False
+    model_indent = 2
+    in_fallbacks = False
+    current_fb: dict[str, Any] | None = None
+
+    for raw in lines:
+        line = raw.rstrip("\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if re.match(r"^model:\s*$", stripped) or stripped == "model:":
+            in_model = True
+            in_fallbacks = False
+            model_indent = 2
+            continue
+
+        if re.match(r"^fallback_providers:\s*$", stripped) or stripped.startswith(
+            "fallback_providers:"
+        ):
+            in_model = False
+            in_fallbacks = True
+            current_fb = None
+            if current_fb is None and ":" in stripped and stripped.split(":", 1)[1].strip():
+                pass
+            continue
+
+        # leaving a top-level block
+        if stripped and not line.startswith((" ", "\t")) and not stripped.startswith("#"):
+            if not stripped.startswith("fallback_providers"):
+                in_model = False
+            if not stripped.startswith("fallback_providers"):
+                if current_fb:
+                    sel.fallbacks.append(current_fb)
+                    current_fb = None
+                in_fallbacks = stripped.startswith("fallback_providers")
+            continue
+
+        if in_model:
+            indent = len(line) - len(line.lstrip(" "))
+            if indent >= 1 and ":" in stripped:
+                key, _, val = stripped.partition(":")
+                key = key.strip()
+                val = _strip_quotes(val.strip())
+                if key in ("default", "model") and val:
+                    sel.model = val
+                elif key == "provider" and val:
+                    sel.provider = val
+            continue
+
+        if in_fallbacks:
+            indent = len(line) - len(line.lstrip(" "))
+            if stripped.startswith("- "):
+                if current_fb:
+                    sel.fallbacks.append(current_fb)
+                current_fb = {}
+                rest = stripped[2:].strip()
+                if ":" in rest:
+                    k, _, v = rest.partition(":")
+                    current_fb[k.strip()] = _strip_quotes(v.strip())
+            elif current_fb is not None and ":" in stripped and indent >= 2:
+                k, _, v = stripped.partition(":")
+                current_fb[k.strip()] = _strip_quotes(v.strip())
+
+    if current_fb:
+        sel.fallbacks.append(current_fb)
+    return sel
+
+
+def read_provider_timeouts(hermes_home: Path, provider: str) -> ProviderTimeouts:
+    """Parse providers.<provider>.{request,stale}_timeout_seconds from config.yaml."""
+    result = ProviderTimeouts(provider=provider)
+    cfg_path = hermes_home / "config.yaml"
+    if not cfg_path.is_file() or not provider:
+        return result
+    lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    in_providers = False
+    in_target = False
+    target_indent = 2
+
+    for idx, raw in enumerate(lines):
+        line = raw.rstrip("\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if re.match(r"^providers:\s*$", stripped) or stripped == "providers:":
+            in_providers = True
+            in_target = False
+            continue
+
+        if in_providers and stripped and not line.startswith((" ", "\t")):
+            # left providers block
+            break
+
+        if not in_providers:
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        # provider key line: "  antigravity-oauth:"
+        if indent == 2 and stripped.endswith(":") and " " not in stripped.rstrip(":"):
+            name = stripped.rstrip(":").strip()
+            in_target = providers_match(name, provider)
+            if in_target:
+                result.present = True
+                result.block_start_line = idx + 1
+                target_indent = indent
+            continue
+
+        if in_target:
+            if indent <= target_indent and stripped.endswith(":") and " " not in stripped.rstrip(":"):
+                # next provider sibling
+                in_target = False
+                continue
+            if indent > target_indent and ":" in stripped:
+                key, _, val = stripped.partition(":")
+                key = key.strip()
+                val = _strip_quotes(val.strip())
+                if key == "request_timeout_seconds" and val:
+                    try:
+                        result.request_timeout_seconds = int(float(val))
+                    except ValueError:
+                        pass
+                elif key == "stale_timeout_seconds" and val:
+                    try:
+                        result.stale_timeout_seconds = int(float(val))
+                    except ValueError:
+                        pass
+    return result
+
+
+def _parse_ts(line: str) -> datetime | None:
+    m = TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def scan_gateway_log(
+    log_path: Path,
+    *,
+    model: str | None,
+    provider: str | None,
+    window_hours: float,
+    now: datetime | None = None,
+    max_bytes: int = 2_000_000,
+) -> dict[str, Any]:
+    """Count primary-tied timeout/stale/fallback hits and observed thresholds."""
+    now = now or datetime.now()
+    cutoff = now - timedelta(hours=window_hours)
+    summary: dict[str, Any] = {
+        "total_hits": 0,
+        "by_kind": {"stale_kill": 0, "timeout": 0, "fallback": 0},
+        "timeout_or_stale": 0,
+        "fallback_count": 0,
+        "observed_thresholds_s": [],
+        "observed_timed_after_s": [],
+        "first_hit_ts": None,
+        "last_hit_ts": None,
+        "sample_hits": [],
+    }
+    if not log_path.is_file():
+        summary["log_exists"] = False
+        return summary
+    summary["log_exists"] = True
+
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # drop partial
+            data = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        summary["log_exists"] = False
+        return summary
+
+    for line in data.splitlines():
+        ts = _parse_ts(line)
+        if ts is not None and ts < cutoff:
+            continue
+
+        kind = None
+        hit_model = None
+        hit_provider = None
+        extra: dict[str, Any] = {}
+
+        m = FALLBACK_RE.search(line)
+        if m:
+            hit_model = m.group("from_model")
+            hit_provider = m.group("from_provider")
+            kind = "fallback"
+            extra["to_model"] = m.group("to_model")
+            extra["to_provider"] = m.group("to_provider")
+            reason = m.group("reason") or ""
+            tm = THRESHOLD_RE.search(reason) or TIMED_AFTER_RE.search(reason)
+            if tm:
+                sec = int(tm.group("sec"))
+                summary["observed_thresholds_s"].append(sec)
+                summary["observed_timed_after_s"].append(sec)
+        else:
+            m = STALE_RE.search(line)
+            if m:
+                hit_model = m.group("model")
+                hit_provider = m.group("provider")
+                kind = "stale_kill"
+            else:
+                m = TIMEOUT_RE.search(line)
+                if m:
+                    hit_model = m.group("model")
+                    hit_provider = m.group("provider")
+                    kind = "timeout"
+                    tm = TIMED_AFTER_RE.search(line) or THRESHOLD_RE.search(line)
+                    if tm:
+                        sec = int(tm.group("sec"))
+                        summary["observed_timed_after_s"].append(sec)
+
+        if kind is None:
+            continue
+        if model and not models_match(hit_model, model):
+            continue
+        if provider and not providers_match(hit_provider, provider):
+            continue
+
+        summary["total_hits"] += 1
+        summary["by_kind"][kind] = summary["by_kind"].get(kind, 0) + 1
+        if kind in ("stale_kill", "timeout"):
+            summary["timeout_or_stale"] += 1
+        if kind == "fallback":
+            summary["fallback_count"] += 1
+        ts_s = ts.strftime("%Y-%m-%d %H:%M:%S") if ts else None
+        if ts_s:
+            if summary["first_hit_ts"] is None:
+                summary["first_hit_ts"] = ts_s
+            summary["last_hit_ts"] = ts_s
+        if len(summary["sample_hits"]) < 8:
+            summary["sample_hits"].append(
+                {
+                    "kind": kind,
+                    "ts": ts_s,
+                    "model": hit_model,
+                    "provider": hit_provider,
+                    **extra,
+                }
+            )
+
+    # de-dup noise stats
+    for key in ("observed_thresholds_s", "observed_timed_after_s"):
+        vals = summary[key]
+        summary[key] = vals
+        if vals:
+            summary[f"{key}_mean"] = round(sum(vals) / len(vals), 1)
+            summary[f"{key}_max"] = max(vals)
+            summary[f"{key}_min"] = min(vals)
+            summary[f"{key}_sum"] = sum(vals)
+    return summary
+
+
+def effective_timeout(timeouts: ProviderTimeouts) -> int | None:
+    vals = [
+        v
+        for v in (timeouts.request_timeout_seconds, timeouts.stale_timeout_seconds)
+        if isinstance(v, int)
+    ]
+    if not vals:
+        return None
+    return max(vals)
+
+
+def decide_status(
+    *,
+    selection: PrimarySelection,
+    timeouts: ProviderTimeouts,
+    summary: dict[str, Any],
+    target_seconds: int,
+    min_fallbacks: int,
+    min_timeouts: int,
+    min_current_timeout: int,
+) -> dict[str, Any]:
+    if not selection.model or not selection.provider:
+        return {
+            "status": "misconfigured",
+            "chronic": False,
+            "needs_clamp": False,
+            "message": "config.yaml missing model.default and/or model.provider",
+            "recommend": "fix_config",
+        }
+
+    chronic = (
+        summary.get("fallback_count", 0) >= min_fallbacks
+        or summary.get("timeout_or_stale", 0) >= min_timeouts
+    )
+    current = effective_timeout(timeouts)
+    # If provider block missing, treat as using gateway defaults (often 45).
+    assumed_default = 45
+    current_eff = current if current is not None else assumed_default
+    already = current is not None and current_eff <= target_seconds
+    high = current_eff >= min_current_timeout
+
+    if chronic and high and not already:
+        tax = summary.get("observed_timed_after_s_sum") or (
+            summary.get("fallback_count", 0) * current_eff
+        )
+        return {
+            "status": "needs_clamp",
+            "chronic": True,
+            "needs_clamp": True,
+            "current_timeout_s": current_eff,
+            "target_timeout_s": target_seconds,
+            "estimated_tax_s": tax,
+            "message": (
+                f"Primary {selection.model} via {selection.provider} is chronically "
+                f"timing out (fallbacks={summary.get('fallback_count', 0)}, "
+                f"timeouts={summary.get('timeout_or_stale', 0)}) with "
+                f"timeout={current_eff}s. Clamp providers.{selection.provider} "
+                f"request/stale timeouts to {target_seconds}s to cut fallback tax."
+            ),
+            "recommend": "apply_clamp",
+        }
+
+    if chronic and already:
+        return {
+            "status": "already_clamped_but_chronic",
+            "chronic": True,
+            "needs_clamp": False,
+            "current_timeout_s": current_eff,
+            "target_timeout_s": target_seconds,
+            "message": (
+                f"Timeouts already ≤{target_seconds}s but primary still chronic. "
+                "Prefer provider-primary-health --enforce-pin / demote; "
+                "gateway may still hold old primary in memory."
+            ),
+            "recommend": "enforce_pin_or_demote",
+        }
+
+    if already:
+        return {
+            "status": "already_clamped",
+            "chronic": False,
+            "needs_clamp": False,
+            "current_timeout_s": current_eff,
+            "target_timeout_s": target_seconds,
+            "message": f"Provider timeouts already ≤{target_seconds}s.",
+            "recommend": "none",
+        }
+
+    if not chronic:
+        return {
+            "status": "healthy",
+            "chronic": False,
+            "needs_clamp": False,
+            "current_timeout_s": current_eff,
+            "target_timeout_s": target_seconds,
+            "message": (
+                f"Primary {selection.model} via {selection.provider} under chronic "
+                f"threshold (fallbacks={summary.get('fallback_count', 0)}, "
+                f"timeouts={summary.get('timeout_or_stale', 0)})."
+            ),
+            "recommend": "none",
+        }
+
+    return {
+        "status": "degraded",
+        "chronic": chronic,
+        "needs_clamp": False,
+        "current_timeout_s": current_eff,
+        "target_timeout_s": target_seconds,
+        "message": "Chronic signal present but timeouts already near target or force required.",
+        "recommend": "monitor",
+    }
+
+
+def _replace_provider_timeouts(
+    text: str,
+    *,
+    provider: str,
+    request_timeout_seconds: int,
+    stale_timeout_seconds: int,
+) -> str:
+    """Textually set or inject providers.<provider> timeout keys. Preserve rest."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        lines = ["\n"]
+
+    out: list[str] = []
+    in_providers = False
+    in_target = False
+    target_indent = 2
+    seen_request = False
+    seen_stale = False
+    providers_found = False
+    target_found = False
+    injected_target = False
+    newline = "\n"
+    if lines and lines[0].endswith("\r\n"):
+        newline = "\r\n"
+
+    def provider_key_line(indent: int = 2) -> str:
+        return f"{' ' * indent}{provider}:{newline}"
+
+    def timeout_lines(indent: int = 4) -> list[str]:
+        pad = " " * indent
+        return [
+            f"{pad}request_timeout_seconds: {request_timeout_seconds}{newline}",
+            f"{pad}stale_timeout_seconds: {stale_timeout_seconds}{newline}",
+        ]
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        raw = line.rstrip("\r\n")
+        stripped = raw.strip()
+
+        if re.match(r"^providers:\s*$", stripped) or stripped == "providers:":
+            in_providers = True
+            providers_found = True
+            in_target = False
+            out.append(line)
+            i += 1
+            continue
+
+        if in_providers and stripped and not raw.startswith((" ", "\t")) and not stripped.startswith("#"):
+            # leaving providers — if target never found, inject before leave
+            if target_found and in_target and not (seen_request and seen_stale):
+                missing = []
+                if not seen_request:
+                    missing.append(
+                        f"{' ' * (target_indent + 2)}request_timeout_seconds: {request_timeout_seconds}{newline}"
+                    )
+                if not seen_stale:
+                    missing.append(
+                        f"{' ' * (target_indent + 2)}stale_timeout_seconds: {stale_timeout_seconds}{newline}"
+                    )
+                out.extend(missing)
+            if not target_found and not injected_target:
+                out.append(provider_key_line(2))
+                out.extend(timeout_lines(4))
+                injected_target = True
+                target_found = True
+            in_providers = False
+            in_target = False
+            out.append(line)
+            i += 1
+            continue
+
+        if in_providers:
+            indent = len(raw) - len(raw.lstrip(" "))
+            # provider sibling keys at indent 2
+            if (
+                indent == 2
+                and stripped.endswith(":")
+                and not stripped.startswith("#")
+                and " " not in stripped.rstrip(":")
+            ):
+                name = stripped.rstrip(":").strip()
+                # closing previous target
+                if in_target and not (seen_request and seen_stale):
+                    missing = []
+                    if not seen_request:
+                        missing.append(
+                            f"{' ' * (target_indent + 2)}request_timeout_seconds: {request_timeout_seconds}{newline}"
+                        )
+                    if not seen_stale:
+                        missing.append(
+                            f"{' ' * (target_indent + 2)}stale_timeout_seconds: {stale_timeout_seconds}{newline}"
+                        )
+                    out.extend(missing)
+                if providers_match(name, provider):
+                    in_target = True
+                    target_found = True
+                    target_indent = indent
+                    seen_request = False
+                    seen_stale = False
+                    out.append(line)
+                else:
+                    in_target = False
+                    out.append(line)
+                i += 1
+                continue
+
+            if in_target and indent > target_indent and ":" in stripped and not stripped.startswith("#"):
+                key, _, _val = stripped.partition(":")
+                key = key.strip()
+                pad = " " * indent
+                if key == "request_timeout_seconds":
+                    out.append(f"{pad}request_timeout_seconds: {request_timeout_seconds}{newline}")
+                    seen_request = True
+                    i += 1
+                    continue
+                if key == "stale_timeout_seconds":
+                    out.append(f"{pad}stale_timeout_seconds: {stale_timeout_seconds}{newline}")
+                    seen_stale = True
+                    i += 1
+                    continue
+
+            out.append(line)
+            i += 1
+            continue
+
+        out.append(line)
+        i += 1
+
+    if in_providers:
+        if in_target and not (seen_request and seen_stale):
+            if not seen_request:
+                out.append(
+                    f"{' ' * (target_indent + 2)}request_timeout_seconds: {request_timeout_seconds}{newline}"
+                )
+            if not seen_stale:
+                out.append(
+                    f"{' ' * (target_indent + 2)}stale_timeout_seconds: {stale_timeout_seconds}{newline}"
+                )
+        elif not target_found:
+            out.append(provider_key_line(2))
+            out.extend(timeout_lines(4))
+
+    joined = "".join(out)
+    if not providers_found:
+        block = (
+            f"providers:{newline}"
+            f"  {provider}:{newline}"
+            f"    request_timeout_seconds: {request_timeout_seconds}{newline}"
+            f"    stale_timeout_seconds: {stale_timeout_seconds}{newline}"
+        )
+        joined = joined.rstrip() + newline + newline + block
+    return joined
+
+
+def _hermes_config_set(key: str, value: str, *, hermes_home: Path) -> dict[str, Any]:
+    import subprocess
+
+    hermes_bin = shutil.which("hermes")
+    if not hermes_bin:
+        return {"ok": False, "error": "hermes_not_on_path"}
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(hermes_home)
+    try:
+        proc = subprocess.run(
+            [hermes_bin, "config", "set", key, value, "--force"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"hermes_config_set_failed: {exc}"}
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    ok = proc.returncode == 0 and (
+        "✓ Set" in out or "Set " in out or f"{key}" in out or "wrote" in out.lower()
+    )
+    return {"ok": ok, "returncode": proc.returncode, "output_tail": out[-400:]}
+
+
+def write_clamp_state(
+    hermes_home: Path,
+    *,
+    provider: str,
+    request_timeout_seconds: int,
+    stale_timeout_seconds: int,
+    previous: dict[str, Any],
+    backup: str | None,
+    reason: str,
+) -> dict[str, Any]:
+    state_dir = hermes_home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = state_dir / STATE_FILENAME
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).isoformat()
+    payload = {
+        "updated_at": now,
+        "provider": provider,
+        "request_timeout_seconds": request_timeout_seconds,
+        "stale_timeout_seconds": stale_timeout_seconds,
+        "previous": previous,
+        "reason": reason,
+        "backup": backup,
+        "tool": "provider-timeout-clamp",
+        "note": (
+            "Clamping reduces fallback tax while a hanging primary remains selected. "
+            "Still prefer provider-primary-health --enforce-pin when pin drifts. "
+            "Gateway may need natural reload to pick up new timeouts."
+        ),
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    payload["path"] = str(path)
+    return payload
+
+
+def apply_clamp(
+    hermes_home: Path,
+    *,
+    provider: str,
+    request_timeout_seconds: int,
+    stale_timeout_seconds: int,
+    dry_run: bool = False,
+    prefer_hermes_cli: bool = True,
+    reason: str = "clamp hanging provider timeouts",
+) -> dict[str, Any]:
+    cfg_path = hermes_home / "config.yaml"
+    if not cfg_path.is_file():
+        return {"ok": False, "error": f"missing config: {cfg_path}"}
+
+    before = read_provider_timeouts(hermes_home, provider)
+    original = cfg_path.read_text(encoding="utf-8")
+    updated = _replace_provider_timeouts(
+        original,
+        provider=provider,
+        request_timeout_seconds=request_timeout_seconds,
+        stale_timeout_seconds=stale_timeout_seconds,
+    )
+    result: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "config_path": str(cfg_path),
+        "provider": provider,
+        "request_timeout_seconds": request_timeout_seconds,
+        "stale_timeout_seconds": stale_timeout_seconds,
+        "previous": {
+            "request_timeout_seconds": before.request_timeout_seconds,
+            "stale_timeout_seconds": before.stale_timeout_seconds,
+            "present": before.present,
+        },
+        "changed": updated != original,
+        "method": None,
+        "backup": None,
+        "verify_ok": False,
+    }
+    if dry_run:
+        result["method"] = "dry_run"
+        result["verify_ok"] = True
+        return result
+
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    backup = cfg_path.with_name(f"config.yaml.bak-provider-timeout-clamp-{stamp}")
+    shutil.copy2(cfg_path, backup)
+    result["backup"] = str(backup)
+
+    method = "textual"
+    if prefer_hermes_cli:
+        k1 = f"providers.{provider}.request_timeout_seconds"
+        k2 = f"providers.{provider}.stale_timeout_seconds"
+        m1 = _hermes_config_set(k1, str(request_timeout_seconds), hermes_home=hermes_home)
+        m2 = _hermes_config_set(k2, str(stale_timeout_seconds), hermes_home=hermes_home)
+        result["hermes_cli"] = {k1: m1, k2: m2}
+        if m1.get("ok") and m2.get("ok"):
+            method = "hermes_config_set"
+        else:
+            cfg_path.write_text(updated, encoding="utf-8")
+            method = "textual_after_cli_fail"
+    else:
+        cfg_path.write_text(updated, encoding="utf-8")
+
+    result["method"] = method
+    after = read_provider_timeouts(hermes_home, provider)
+    result["after"] = {
+        "request_timeout_seconds": after.request_timeout_seconds,
+        "stale_timeout_seconds": after.stale_timeout_seconds,
+        "present": after.present,
+    }
+    result["verify_ok"] = (
+        after.request_timeout_seconds == request_timeout_seconds
+        and after.stale_timeout_seconds == stale_timeout_seconds
+    )
+    # If CLI path wrote something hermes normalizes differently, fall back to textual.
+    if not result["verify_ok"]:
+        cfg_path.write_text(updated, encoding="utf-8")
+        result["method"] = "textual_verify_repair"
+        after = read_provider_timeouts(hermes_home, provider)
+        result["after"] = {
+            "request_timeout_seconds": after.request_timeout_seconds,
+            "stale_timeout_seconds": after.stale_timeout_seconds,
+            "present": after.present,
+        }
+        result["verify_ok"] = (
+            after.request_timeout_seconds == request_timeout_seconds
+            and after.stale_timeout_seconds == stale_timeout_seconds
+        )
+
+    result["state"] = write_clamp_state(
+        hermes_home,
+        provider=provider,
+        request_timeout_seconds=request_timeout_seconds,
+        stale_timeout_seconds=stale_timeout_seconds,
+        previous=result["previous"],
+        backup=result["backup"],
+        reason=reason,
+    )
+    return result
+
+
+def audit(
+    *,
+    hermes_home: Path,
+    window_hours: float = 12.0,
+    min_fallbacks: int = 3,
+    min_timeouts: int = 5,
+    target_seconds: int = 12,
+    min_current_timeout: int = 30,
+    provider: str | None = None,
+    scan_log: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    hermes_home = expand_path(hermes_home)
+    selection = read_primary_selection(hermes_home)
+    target_provider = provider or selection.provider or ""
+    timeouts = read_provider_timeouts(hermes_home, target_provider) if target_provider else ProviderTimeouts(provider="")
+    log_path = hermes_home / "logs" / "gateway.error.log"
+    if scan_log:
+        summary = scan_gateway_log(
+            log_path,
+            model=selection.model,
+            provider=selection.provider,
+            window_hours=window_hours,
+            now=now,
+        )
+    else:
+        summary = {
+            "total_hits": 0,
+            "by_kind": {},
+            "timeout_or_stale": 0,
+            "fallback_count": 0,
+            "log_exists": log_path.is_file(),
+        }
+
+    overall = decide_status(
+        selection=selection,
+        timeouts=timeouts,
+        summary=summary,
+        target_seconds=target_seconds,
+        min_fallbacks=min_fallbacks,
+        min_timeouts=min_timeouts,
+        min_current_timeout=min_current_timeout,
+    )
+
+    return {
+        "checked_at": time.time(),
+        "version": __version__,
+        "hermes_home": str(hermes_home),
+        "selection": {
+            "model": selection.model,
+            "provider": selection.provider,
+            "fallbacks": selection.fallbacks,
+            "config_path": selection.config_path,
+        },
+        "timeouts": asdict(timeouts),
+        "window_hours": window_hours,
+        "log_path": str(log_path),
+        "summary": summary,
+        "overall": overall,
+        "secrets_redacted": True,
+    }
+
+
+def exit_code_for(report: dict[str, Any]) -> int:
+    status = (report.get("overall") or {}).get("status")
+    action = report.get("action") or {}
+    if action.get("verify_ok"):
+        return 0
+    if status == "misconfigured":
+        return 2
+    if status == "needs_clamp":
+        return 1
+    return 0
+
+
+def format_human(report: dict[str, Any]) -> str:
+    sel = report.get("selection") or {}
+    t = report.get("timeouts") or {}
+    o = report.get("overall") or {}
+    s = report.get("summary") or {}
+    lines = [
+        f"provider-timeout-clamp v{report.get('version')}",
+        f"primary: {sel.get('model')} via {sel.get('provider')}",
+        f"timeouts[{t.get('provider')}]: request={t.get('request_timeout_seconds')} "
+        f"stale={t.get('stale_timeout_seconds')} present={t.get('present')}",
+        f"window={report.get('window_hours')}h hits={s.get('total_hits')} "
+        f"fallback={s.get('fallback_count')} timeout_or_stale={s.get('timeout_or_stale')}",
+    ]
+    if s.get("observed_timed_after_s_sum"):
+        lines.append(
+            f"observed timed-after sum={s.get('observed_timed_after_s_sum')}s "
+            f"mean={s.get('observed_timed_after_s_mean')} max={s.get('observed_timed_after_s_max')}"
+        )
+    lines.append(f"status={o.get('status')} recommend={o.get('recommend')}")
+    if o.get("message"):
+        lines.append(o["message"])
+    action = report.get("action")
+    if action:
+        lines.append(
+            f"action: ok={action.get('ok')} verify_ok={action.get('verify_ok')} "
+            f"method={action.get('method')} backup={action.get('backup')}"
+        )
+        after = action.get("after") or {}
+        if after:
+            lines.append(
+                f"after: request={after.get('request_timeout_seconds')} "
+                f"stale={after.get('stale_timeout_seconds')}"
+            )
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="provider-timeout-clamp",
+        description="Clamp hanging Hermes provider timeouts to cut fallback tax.",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--hermes-home", default=None, help="Override HERMES_HOME")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON report")
+    p.add_argument("--window-hours", type=float, default=12.0)
+    p.add_argument("--min-fallbacks", type=int, default=3)
+    p.add_argument("--min-timeouts", type=int, default=5)
+    p.add_argument(
+        "--target-seconds",
+        type=int,
+        default=12,
+        help="Clamp request/stale timeouts to this many seconds (default 12)",
+    )
+    p.add_argument(
+        "--min-current-timeout",
+        type=int,
+        default=30,
+        help="Only clamp when current effective timeout is >= this (default 30)",
+    )
+    p.add_argument("--provider", default=None, help="Provider key to clamp (default: model.provider)")
+    p.add_argument("--apply", action="store_true", help="Apply clamp when needed (or with --force)")
+    p.add_argument("--force", action="store_true", help="Apply even when under chronic threshold")
+    p.add_argument("--dry-run", action="store_true", help="Show clamp plan without writing")
+    p.add_argument(
+        "--no-hermes-cli",
+        action="store_true",
+        help="Skip hermes config set; textual rewrite only",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    home = expand_path(args.hermes_home) if args.hermes_home else default_hermes_home()
+    report = audit(
+        hermes_home=home,
+        window_hours=args.window_hours,
+        min_fallbacks=args.min_fallbacks,
+        min_timeouts=args.min_timeouts,
+        target_seconds=args.target_seconds,
+        min_current_timeout=args.min_current_timeout,
+        provider=args.provider,
+    )
+
+    should_apply = False
+    if args.apply or args.dry_run:
+        overall = report["overall"]
+        if overall.get("needs_clamp") or args.force:
+            should_apply = True
+        elif args.dry_run and overall.get("status") in {
+            "needs_clamp",
+            "already_clamped",
+            "already_clamped_but_chronic",
+            "healthy",
+            "degraded",
+        }:
+            # dry-run always shows plan when user asked
+            should_apply = True
+
+    if should_apply:
+        sel = report["selection"]
+        provider = args.provider or sel.get("provider")
+        if not provider:
+            report["action"] = {"ok": False, "error": "no_provider"}
+        else:
+            report["action"] = apply_clamp(
+                home,
+                provider=provider,
+                request_timeout_seconds=args.target_seconds,
+                stale_timeout_seconds=args.target_seconds,
+                dry_run=args.dry_run and not args.apply,
+                prefer_hermes_cli=not args.no_hermes_cli,
+                reason=(
+                    f"clamp {provider} timeouts to {args.target_seconds}s "
+                    f"(status={report['overall'].get('status')})"
+                ),
+            )
+            # refresh timeouts view after apply
+            if not (args.dry_run and not args.apply):
+                report["timeouts"] = asdict(read_provider_timeouts(home, provider))
+                report["overall"] = decide_status(
+                    selection=PrimarySelection(
+                        model=sel.get("model"),
+                        provider=sel.get("provider"),
+                        fallbacks=sel.get("fallbacks") or [],
+                        config_path=sel.get("config_path") or "",
+                    ),
+                    timeouts=read_provider_timeouts(home, provider),
+                    summary=report["summary"],
+                    target_seconds=args.target_seconds,
+                    min_fallbacks=args.min_fallbacks,
+                    min_timeouts=args.min_timeouts,
+                    min_current_timeout=args.min_current_timeout,
+                )
+
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(format_human(report))
+    return exit_code_for(report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
