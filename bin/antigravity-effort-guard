@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Audit / apply Antigravity (agy) model+effort resolution so Hermes never double-sends --effort.
+
+Root cause (verified 2026-12-04 against live `agy`):
+  agy rejects combinations like:
+    --model gemini-3.8-flash-high --effort high
+    --model gemini-4-hydrogen-high --effort high
+  and for legacy flash even:
+    --model gemini-3.8-flash --effort high
+  Hydrogen family accepts either bare base + --effort OR suffix-only, never both.
+
+This tool embeds the correct resolve_model_and_effort contract, unit-tests it,
+optionally patches the installed antigravity-oauth plugin models.py in-place,
+and never prints secrets.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+_FALLBACK_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6-thinking",
+    "gpt-oss-120b-medium",
+]
+
+_MODEL_ALIASES = {
+    "default": "gemini-4-hydrogen",
+    "flash": "gemini-4-hydrogen",
+    "gemini-flash": "gemini-4-hydrogen",
+    "hydrogen": "gemini-4-hydrogen",
+    "gemini-4": "gemini-4-hydrogen",
+    "gemini-3.8": "gemini-3.8-flash",
+    "pro": "gemini-3.1-pro",
+    "gemini-pro": "gemini-3.1-pro",
+    "gemini-3.1": "gemini-3.1-pro",
+    "sonnet": "claude-sonnet-4-6",
+    "claude-sonnet": "claude-sonnet-4-6",
+    "opus": "claude-opus-4-6-thinking",
+    "claude-opus": "claude-opus-4-6-thinking",
+}
+
+_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low")
+
+
+def _normalize_effort(effort: str | None) -> str | None:
+    if not effort:
+        return None
+    e = str(effort).strip().lower()
+    if e in ("none", "off", "minimal"):
+        return "low"
+    if e in ("xhigh", "max", "ultra"):
+        return "xhigh"
+    if e in ("low", "medium", "high"):
+        return e
+    return "medium"
+
+
+def _strip_effort_suffix(model: str) -> tuple[str, str | None]:
+    lower = model.lower()
+    for suffix in _EFFORT_SUFFIXES:
+        if lower.endswith(suffix):
+            return model[: -len(suffix)], suffix[1:]
+    return model, None
+
+
+def _gemini_uses_cli_effort_flag(base_model: str) -> bool:
+    return "hydrogen" in base_model.lower()
+
+
+def _concrete_gemini_effort(base_model: str, effort: str) -> str:
+    b = base_model.lower()
+    if b == "gemini-3.1-pro" or b.endswith("3.1-pro"):
+        return "low" if effort == "low" else "high"
+    if "hydrogen" in b:
+        if effort in ("low", "medium", "high", "xhigh"):
+            return effort
+        return "medium"
+    if effort == "xhigh":
+        return "high"
+    if effort in ("low", "medium", "high"):
+        return effort
+    return "medium"
+
+
+def resolve_model_and_effort(
+    model: str | None,
+    reasoning_effort: str | None = None,
+    *,
+    config_effort: str | None = None,
+) -> tuple[str, str | None]:
+    """Canonical agy-safe resolution (no hermes_cli dependency)."""
+    m = str(model or "gemini-4-hydrogen").strip()
+    m = _MODEL_ALIASES.get(m.lower(), m)
+    base_model, suffix_effort = _strip_effort_suffix(m)
+
+    effort = _normalize_effort(reasoning_effort)
+    if not effort and suffix_effort:
+        effort = suffix_effort
+    if not effort:
+        effort = _normalize_effort(config_effort)
+    if not effort:
+        effort = "medium"
+
+    if not base_model.lower().startswith("gemini-"):
+        return m, None
+
+    concrete = _concrete_gemini_effort(base_model, effort)
+    if _gemini_uses_cli_effort_flag(base_model):
+        return base_model, concrete
+    return f"{base_model}-{concrete}", None
+
+
+CONTRACT_CASES: list[tuple[str, str | None, tuple[str, str | None]]] = [
+    ("gemini-3.8-flash", "high", ("gemini-3.8-flash-high", None)),
+    ("gemini-3.8-flash-high", "high", ("gemini-3.8-flash-high", None)),
+    ("gemini-3.8-flash", "low", ("gemini-3.8-flash-low", None)),
+    ("gemini-3.8-flash", "max", ("gemini-3.8-flash-high", None)),
+    ("gemini-3.8-flash-high", "low", ("gemini-3.8-flash-low", None)),
+    ("gemini-3.1-pro", "medium", ("gemini-3.1-pro-high", None)),
+    ("gemini-3.1-pro", "low", ("gemini-3.1-pro-low", None)),
+    ("gemini-4-hydrogen", "high", ("gemini-4-hydrogen", "high")),
+    ("gemini-4-hydrogen-medium", "high", ("gemini-4-hydrogen", "high")),
+    ("gemini-4-hydrogen", "xhigh", ("gemini-4-hydrogen", "xhigh")),
+    ("gemini-4-hydrogen", "max", ("gemini-4-hydrogen", "xhigh")),
+    ("gemini-4-hydrogen-high", None, ("gemini-4-hydrogen", "high")),
+    ("claude-sonnet-4-6", "high", ("claude-sonnet-4-6", None)),
+    ("gpt-oss-120b-medium", "high", ("gpt-oss-120b-medium", None)),
+]
+
+
+def run_contract_tests() -> dict[str, Any]:
+    failures: list[dict[str, Any]] = []
+    for model, effort, expected in CONTRACT_CASES:
+        got = resolve_model_and_effort(model, effort)
+        if got != expected:
+            failures.append(
+                {"model": model, "effort": effort, "got": list(got), "expected": list(expected)}
+            )
+    return {
+        "cases": len(CONTRACT_CASES),
+        "passed": len(CONTRACT_CASES) - len(failures),
+        "failed": len(failures),
+        "failures": failures,
+        "ok": not failures,
+    }
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def default_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return expand_path(env)
+    return expand_path(Path.home() / ".hermes")
+
+
+def find_plugin_models(hermes_home: Path) -> list[Path]:
+    root = hermes_home / "runtime" / "provider-plugins"
+    if not root.is_dir():
+        return []
+    hits: list[Path] = []
+    for path in root.rglob("models.py"):
+        # Match antigravity-oauth plugin package
+        if path.parent.name in {"antigravity-oauth", "antigravity-agy"}:
+            hits.append(path)
+        elif "antigravity" in str(path).lower() and path.name == "models.py":
+            hits.append(path)
+    return sorted(set(hits))
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def models_py_looks_fixed(text: str) -> dict[str, bool]:
+    return {
+        "has_hydrogen_cli_effort": "_gemini_uses_cli_effort_flag" in text
+        or ('"hydrogen" in' in text and "return base_model, concrete" in text),
+        "documents_no_double_effort": "Never pass" in text or "never both" in text.lower()
+        or "invalid model selection" in text,
+        "has_xhigh": "xhigh" in text,
+        "returns_none_effort_for_flash_suffix": (
+            'return f"{base_model}-{concrete}", None' in text
+            or "return f\"{base_model}-{concrete}\", None" in text
+            or (", None)" in text and "flash" in text)
+        ),
+    }
+
+
+def fixed_models_source() -> str:
+    """Return the canonical fixed models.py body shipped beside this CLI."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent
+        / "skills"
+        / "software-development"
+        / "antigravity-effort-guard"
+        / "models_fixed.py",
+        Path.home()
+        / ".hermes"
+        / "skills"
+        / "software-development"
+        / "antigravity-effort-guard"
+        / "models_fixed.py",
+        here.parent / "models_fixed.py",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c.read_text(encoding="utf-8")
+    # Fallback: minimal fixed module embedded here (models.py API surface only).
+    return _EMBEDDED_FIXED_MODELS
+
+
+_EMBEDDED_FIXED_MODELS = '''"""Model catalog mapping and reasoning effort resolution for Antigravity."""
+
+from __future__ import annotations
+
+_FALLBACK_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6-thinking",
+    "gpt-oss-120b-medium",
+]
+
+_MODEL_ALIASES = {
+    "default": "gemini-4-hydrogen",
+    "flash": "gemini-4-hydrogen",
+    "gemini-flash": "gemini-4-hydrogen",
+    "hydrogen": "gemini-4-hydrogen",
+    "gemini-4": "gemini-4-hydrogen",
+    "gemini-3.8": "gemini-3.8-flash",
+    "pro": "gemini-3.1-pro",
+    "gemini-pro": "gemini-3.1-pro",
+    "gemini-3.1": "gemini-3.1-pro",
+    "sonnet": "claude-sonnet-4-6",
+    "claude-sonnet": "claude-sonnet-4-6",
+    "opus": "claude-opus-4-6-thinking",
+    "claude-opus": "claude-opus-4-6-thinking",
+}
+
+_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low")
+
+
+def _normalize_effort(effort: str | None) -> str | None:
+    if not effort:
+        return None
+    e = str(effort).strip().lower()
+    if e in ("none", "off", "minimal"):
+        return "low"
+    if e in ("xhigh", "max", "ultra"):
+        return "xhigh"
+    if e in ("low", "medium", "high"):
+        return e
+    return "medium"
+
+
+def _strip_effort_suffix(model: str) -> tuple[str, str | None]:
+    lower = model.lower()
+    for suffix in _EFFORT_SUFFIXES:
+        if lower.endswith(suffix):
+            return model[: -len(suffix)], suffix[1:]
+    return model, None
+
+
+def _gemini_uses_cli_effort_flag(base_model: str) -> bool:
+    return "hydrogen" in base_model.lower()
+
+
+def _concrete_gemini_effort(base_model: str, effort: str) -> str:
+    b = base_model.lower()
+    if b == "gemini-3.1-pro" or b.endswith("3.1-pro"):
+        return "low" if effort == "low" else "high"
+    if "hydrogen" in b:
+        if effort in ("low", "medium", "high", "xhigh"):
+            return effort
+        return "medium"
+    if effort == "xhigh":
+        return "high"
+    if effort in ("low", "medium", "high"):
+        return effort
+    return "medium"
+
+
+def resolve_model_and_effort(
+    model: str | None,
+    reasoning_effort: str | None = None,
+) -> tuple[str, str | None]:
+    """Map user/hermes model request to concrete CLI model ID and effort level.
+
+    Never pass --effort together with a model id that already embeds an effort
+    suffix. Hydrogen: bare base + --effort. Legacy flash/pro: suffix only.
+    """
+    m = str(model or "gemini-4-hydrogen").strip()
+    m = _MODEL_ALIASES.get(m.lower(), m)
+    base_model, suffix_effort = _strip_effort_suffix(m)
+
+    effort = _normalize_effort(reasoning_effort)
+    if not effort and suffix_effort:
+        effort = suffix_effort
+    if not effort:
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            cfg_effort = load_config_readonly().get("agent", {}).get("reasoning_effort")
+            effort = _normalize_effort(cfg_effort)
+        except Exception:
+            pass
+    if not effort:
+        effort = "medium"
+
+    if not base_model.lower().startswith("gemini-"):
+        return m, None
+
+    concrete = _concrete_gemini_effort(base_model, effort)
+    if _gemini_uses_cli_effort_flag(base_model):
+        return base_model, concrete
+    return f"{base_model}-{concrete}", None
+'''
+
+
+def audit(hermes_home: Path | None = None) -> dict[str, Any]:
+    home = hermes_home or default_hermes_home()
+    contract = run_contract_tests()
+    plugins = find_plugin_models(home)
+    plugin_reports: list[dict[str, Any]] = []
+    for p in plugins:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            plugin_reports.append({"path": str(p), "error": str(exc)})
+            continue
+        flags = models_py_looks_fixed(text)
+        plugin_reports.append(
+            {
+                "path": str(p),
+                "sha256": _sha256(p),
+                "bytes": p.stat().st_size,
+                "flags": flags,
+                "looks_fixed": all(flags.values())
+                or (
+                    flags.get("has_hydrogen_cli_effort")
+                    and flags.get("has_xhigh")
+                    and ("return base_model, concrete" in text or "return base_model, concrete_effort" in text
+                         or flags.get("returns_none_effort_for_flash_suffix"))
+                ),
+            }
+        )
+
+    any_plugin = bool(plugin_reports)
+    all_fixed = any_plugin and all(r.get("looks_fixed") for r in plugin_reports if "error" not in r)
+    overall = "ok" if contract["ok"] and (all_fixed or not any_plugin) else (
+        "needs_apply" if contract["ok"] else "contract_failed"
+    )
+    if not any_plugin:
+        overall = "ok_no_plugin" if contract["ok"] else "contract_failed"
+
+    return {
+        "version": __version__,
+        "hermes_home": str(home),
+        "contract": contract,
+        "plugins": plugin_reports,
+        "overall": overall,
+        "recommendation": (
+            "Contract green and plugin already fixed."
+            if overall == "ok"
+            else "Run with --apply to write fixed models.py into antigravity plugin path(s)."
+            if overall == "needs_apply"
+            else "No antigravity plugin models.py found under runtime/provider-plugins (contract still verified)."
+            if overall == "ok_no_plugin"
+            else "Embedded contract tests failed — do not apply."
+        ),
+    }
+
+
+def apply_fix(hermes_home: Path | None = None, *, dry_run: bool = False) -> dict[str, Any]:
+    home = hermes_home or default_hermes_home()
+    report = audit(home)
+    if not report["contract"]["ok"]:
+        report["apply"] = {"ok": False, "reason": "contract_failed"}
+        return report
+
+    source = fixed_models_source()
+    actions: list[dict[str, Any]] = []
+    for p in find_plugin_models(home):
+        before = _sha256(p) if p.is_file() else None
+        backup = p.with_suffix(p.suffix + f".bak-antigravity-effort-guard")
+        entry: dict[str, Any] = {"path": str(p), "before_sha256": before, "dry_run": dry_run}
+        if dry_run:
+            entry["would_write_bytes"] = len(source.encode("utf-8"))
+            entry["backup"] = str(backup)
+        else:
+            if p.is_file() and not backup.exists():
+                shutil.copy2(p, backup)
+            p.write_text(source, encoding="utf-8")
+            entry["after_sha256"] = _sha256(p)
+            entry["backup"] = str(backup)
+            # Drop stale bytecode next to models.py if present (best-effort, non-recursive).
+            pyc = p.with_suffix(".pyc")
+            if pyc.is_file():
+                try:
+                    pyc.unlink()
+                    entry["removed_pyc"] = str(pyc)
+                except OSError:
+                    pass
+        actions.append(entry)
+
+    report["apply"] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "actions": actions,
+        "count": len(actions),
+    }
+    report["overall"] = "applied_dry_run" if dry_run else ("applied" if actions else "nothing_to_apply")
+    return report
+
+
+def format_human(report: dict[str, Any]) -> str:
+    lines = [
+        f"antigravity-effort-guard v{report.get('version', __version__)}",
+        f"home: {report.get('hermes_home')}",
+        f"contract: passed={report['contract']['passed']}/{report['contract']['cases']} "
+        f"failed={report['contract']['failed']} ok={report['contract']['ok']}",
+        f"overall: {report.get('overall')}",
+        f"recommendation: {report.get('recommendation')}",
+    ]
+    for p in report.get("plugins") or []:
+        if "error" in p:
+            lines.append(f"  plugin ERROR {p.get('path')}: {p['error']}")
+            continue
+        lines.append(
+            f"  plugin {'FIXED' if p.get('looks_fixed') else 'STALE'} {p.get('path')} "
+            f"sha={str(p.get('sha256', ''))[:12]}…"
+        )
+    if report.get("apply"):
+        app = report["apply"]
+        lines.append(f"apply: ok={app.get('ok')} dry_run={app.get('dry_run')} count={app.get('count')}")
+        for a in app.get("actions") or []:
+            lines.append(f"  wrote={a.get('path')} backup={a.get('backup')}")
+    if report["contract"].get("failures"):
+        lines.append("failures:")
+        for f in report["contract"]["failures"]:
+            lines.append(f"  {f}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="machine-readable JSON")
+    parser.add_argument("--home", type=str, default=None, help="override HERMES_HOME")
+    parser.add_argument("--apply", action="store_true", help="write fixed models.py into plugin tree")
+    parser.add_argument("--dry-run", action="store_true", help="with --apply, do not write")
+    parser.add_argument("--self-test", action="store_true", help="run contract tests only")
+    args = parser.parse_args(argv)
+
+    home = expand_path(args.home) if args.home else default_hermes_home()
+
+    if args.self_test:
+        report = {"version": __version__, "contract": run_contract_tests(), "overall": "self_test"}
+        report["overall"] = "ok" if report["contract"]["ok"] else "contract_failed"
+    elif args.apply:
+        report = apply_fix(home, dry_run=args.dry_run)
+    else:
+        report = audit(home)
+
+    if args.json:
+        import json
+
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        if args.self_test:
+            c = report["contract"]
+            print(
+                f"antigravity-effort-guard self-test: "
+                f"{c['passed']}/{c['cases']} passed, failed={c['failed']}"
+            )
+            if c["failures"]:
+                for f in c["failures"]:
+                    print(f"  FAIL {f}")
+        else:
+            print(format_human(report))
+
+    if report.get("contract", {}).get("ok") is False:
+        return 2
+    if report.get("overall") in {"needs_apply"}:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
