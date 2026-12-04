@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+"""Audit Hermes primary model health from gateway logs; optional safe demote.
+
+Chronic Antigravity/primary hangs waste 45–70s per turn before fallback_providers
+fire. This tool:
+
+  * reads model.default + model.provider + fallback_providers from config.yaml
+  * scans gateway.error.log for TimeoutError / stale_call_kill / Model fallback
+    tied to that primary (never prints secrets)
+  * optionally demotes primary to the first configured fallback with a timestamped
+    backup, or pins an explicit --set-primary MODEL --set-provider PROVIDER
+
+Exit codes:
+  0  healthy / ok_after_demote / degraded but under threshold
+  1  chronic_timeout (needs demote or operator action)
+  2  misconfigured / no fallback available for demote
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.2.0"
+
+PIN_FILENAME = "PROVIDER_PRIMARY_PIN.json"
+
+TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+# "Model fallback: MODEL via PROVIDER could not respond (REASON); using MODEL via PROVIDER."
+# Reason may contain nested parentheses (e.g. threshold: 45s), so capture up to "); using".
+FALLBACK_RE = re.compile(
+    r"Model fallback:\s*(?P<from_model>\S+)\s+via\s+(?P<from_provider>\S+)\s+"
+    r"could not respond\s*\((?P<reason>.*)\)\s*;\s*using\s+"
+    r"(?P<to_model>\S+)\s+via\s+(?P<to_provider>\S+)",
+    re.I,
+)
+TIMEOUT_RE = re.compile(
+    r"error_type=TimeoutError.*?provider=(?P<provider>\S+)\s+.*?model=(?P<model>\S+)",
+    re.I,
+)
+STALE_RE = re.compile(
+    r"stale_call_kill.*?provider=(?P<provider>\S+)\s+.*?model=(?P<model>\S+)",
+    re.I,
+)
+AUTH_FAIL_RE = re.compile(
+    r"authentication failed.*?provider=(?P<provider>\S+)|"
+    r"Antigravity model error:\s*authentication failed",
+    re.I,
+)
+
+# Order matters: more specific auth/quota labels before generic "timed out".
+REASON_BUCKETS = (
+    ("authentication failed", "auth"),
+    ("invalid model selection", "invalid_model"),
+    ("model not found", "invalid_model"),
+    ("billing or quota", "quota"),
+    ("rate limit", "rate_limit"),
+    ("request timeout", "timeout"),
+    ("timed out", "timeout"),
+    ("402", "quota"),
+    ("429", "rate_limit"),
+)
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve(strict=False)
+
+
+def default_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return expand_path(env)
+    return expand_path(Path.home() / ".hermes")
+
+
+def load_yaml_mapping(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        return _minimal_model_from_yaml(text)
+    except Exception:
+        return {}
+
+
+def _minimal_model_from_yaml(text: str) -> dict[str, Any]:
+    """Best-effort model/fallback extraction when PyYAML is missing."""
+    out: dict[str, Any] = {}
+    model: dict[str, Any] = {}
+    fallbacks: list[dict[str, Any]] = []
+    section: str | None = None
+    current_fb: dict[str, Any] | None = None
+
+    def flush_fb() -> None:
+        nonlocal current_fb
+        if current_fb:
+            fallbacks.append(current_fb)
+            current_fb = None
+
+    for raw in text.splitlines():
+        if raw and not raw.startswith((" ", "\t")) and not raw.lstrip().startswith("#"):
+            flush_fb()
+            if re.match(r"^model:\s*$", raw):
+                section = "model"
+                continue
+            if re.match(r"^fallback_providers:\s*$", raw):
+                section = "fallback"
+                continue
+            if re.match(r"^providers:\s*$", raw):
+                section = "providers"
+                continue
+            section = None
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if section == "model" and ":" in stripped and not stripped.startswith("-"):
+            key, _, val = stripped.partition(":")
+            key = key.strip()
+            val = val.strip().strip("'\"")
+            if key in ("default", "provider", "model") and val:
+                if key == "model":
+                    model["default"] = val
+                else:
+                    model[key] = val
+        elif section == "fallback":
+            if stripped.startswith("-"):
+                flush_fb()
+                current_fb = {}
+                rest = stripped[1:].strip()
+                if rest and ":" in rest:
+                    k, _, v = rest.partition(":")
+                    current_fb[k.strip()] = v.strip().strip("'\"")
+            elif current_fb is not None and ":" in stripped:
+                k, _, v = stripped.partition(":")
+                current_fb[k.strip()] = v.strip().strip("'\"")
+    flush_fb()
+    if model:
+        out["model"] = model
+    if fallbacks:
+        out["fallback_providers"] = fallbacks
+    return out
+
+
+def parse_ts(line: str) -> datetime | None:
+    m = TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        # Local wall clock as logged by gateway (no tz in line).
+        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def classify_reason(reason: str) -> str:
+    low = (reason or "").lower()
+    for needle, bucket in REASON_BUCKETS:
+        if needle in low:
+            return bucket
+    return "other"
+
+
+def _norm(s: str | None) -> str:
+    return (s or "").strip().rstrip(".,;:)")
+
+
+def _clean_id(s: str | None) -> str | None:
+    if s is None:
+        return None
+    t = str(s).strip().rstrip(".,;:)\"'")
+    return t or None
+
+
+def models_match(a: str | None, b: str | None) -> bool:
+    """Loose match: exact, or shared bare base (strip effort suffixes)."""
+    if not a or not b:
+        return False
+    a_n, b_n = _norm(a).lower(), _norm(b).lower()
+    if a_n == b_n:
+        return True
+    suffixes = ("-xhigh", "-high", "-medium", "-low")
+    def bare(x: str) -> str:
+        for s in suffixes:
+            if x.endswith(s):
+                return x[: -len(s)]
+        return x
+    return bare(a_n) == bare(b_n) or bare(a_n) in b_n or bare(b_n) in a_n
+
+
+def providers_match(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return True  # unknown provider in line → don't exclude
+    return _norm(a).lower() == _norm(b).lower()
+
+
+@dataclass
+class PrimarySelection:
+    model: str | None = None
+    provider: str | None = None
+    fallbacks: list[dict[str, str]] = field(default_factory=list)
+    provider_timeouts: dict[str, Any] = field(default_factory=dict)
+    config_path: str = ""
+
+
+@dataclass
+class EventHit:
+    kind: str  # timeout | stale_kill | fallback | auth
+    ts: str | None = None
+    model: str | None = None
+    provider: str | None = None
+    to_model: str | None = None
+    to_provider: str | None = None
+    reason_bucket: str = "other"
+    reason: str = ""
+
+
+def read_primary_selection(hermes_home: Path) -> PrimarySelection:
+    cfg_path = hermes_home / "config.yaml"
+    data = load_yaml_mapping(cfg_path)
+    model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
+    default = model_block.get("default") or model_block.get("model")
+    provider = model_block.get("provider")
+    raw_fb = data.get("fallback_providers") or []
+    fallbacks: list[dict[str, str]] = []
+    if isinstance(raw_fb, list):
+        for item in raw_fb:
+            if not isinstance(item, dict):
+                continue
+            entry = {
+                "model": str(item.get("model") or "").strip(),
+                "provider": str(item.get("provider") or "").strip(),
+            }
+            if item.get("key_env"):
+                entry["key_env"] = str(item.get("key_env")).strip()
+            if item.get("base_url"):
+                entry["base_url"] = str(item.get("base_url")).strip()
+            if entry["model"] or entry["provider"]:
+                fallbacks.append(entry)
+    prov_block = data.get("providers") if isinstance(data.get("providers"), dict) else {}
+    provider_timeouts: dict[str, Any] = {}
+    if provider and isinstance(prov_block.get(provider), dict):
+        provider_timeouts = {
+            k: v
+            for k, v in prov_block[provider].items()
+            if "timeout" in str(k).lower()
+        }
+    return PrimarySelection(
+        model=str(default).strip() if default else None,
+        provider=str(provider).strip() if provider else None,
+        fallbacks=fallbacks,
+        provider_timeouts=provider_timeouts,
+        config_path=str(cfg_path),
+    )
+
+
+def scan_gateway_log(
+    log_path: Path,
+    *,
+    primary_model: str | None,
+    primary_provider: str | None,
+    window_hours: float = 12.0,
+    now: datetime | None = None,
+    max_lines: int = 200_000,
+) -> list[EventHit]:
+    if not log_path.is_file():
+        return []
+    # Read tail efficiently for large logs
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    now = now or datetime.now()
+    cutoff = now - timedelta(hours=window_hours)
+    hits: list[EventHit] = []
+
+    for line in lines:
+        ts = parse_ts(line)
+        if ts is not None and ts < cutoff:
+            continue
+        ts_s = ts.isoformat(sep=" ") if ts else None
+
+        m = FALLBACK_RE.search(line)
+        if m:
+            from_model = m.group("from_model")
+            from_provider = m.group("from_provider")
+            if primary_model and not models_match(from_model, primary_model):
+                continue
+            if primary_provider and not providers_match(from_provider, primary_provider):
+                continue
+            reason = m.group("reason") or ""
+            hits.append(
+                EventHit(
+                    kind="fallback",
+                    ts=ts_s,
+                    model=_clean_id(from_model),
+                    provider=_clean_id(from_provider),
+                    to_model=_clean_id(m.group("to_model")),
+                    to_provider=_clean_id(m.group("to_provider")),
+                    reason_bucket=classify_reason(reason),
+                    reason=reason[:200],
+                )
+            )
+            continue
+
+        m = TIMEOUT_RE.search(line)
+        if m:
+            model = m.group("model")
+            provider = m.group("provider")
+            if primary_model and not models_match(model, primary_model):
+                continue
+            if primary_provider and not providers_match(provider, primary_provider):
+                continue
+            hits.append(
+                EventHit(
+                    kind="timeout",
+                    ts=ts_s,
+                    model=model,
+                    provider=provider,
+                    reason_bucket="timeout",
+                    reason="TimeoutError",
+                )
+            )
+            continue
+
+        m = STALE_RE.search(line)
+        if m:
+            model = m.group("model")
+            # model may include trailing em-dash clause; strip
+            model = model.split("—")[0].split(" - ")[0].strip()
+            provider = m.group("provider")
+            if primary_model and not models_match(model, primary_model):
+                continue
+            if primary_provider and not providers_match(provider, primary_provider):
+                continue
+            hits.append(
+                EventHit(
+                    kind="stale_kill",
+                    ts=ts_s,
+                    model=model,
+                    provider=provider,
+                    reason_bucket="timeout",
+                    reason="stale_call_kill",
+                )
+            )
+            continue
+
+        if primary_provider and primary_provider.lower() in line.lower():
+            if AUTH_FAIL_RE.search(line) and (
+                not primary_model or primary_model.split("-")[0].lower() in line.lower()
+                or "authentication failed" in line.lower()
+            ):
+                # Only count if model mentioned matches or line is clearly primary provider auth
+                if primary_model and primary_model.lower() not in line.lower():
+                    # still count provider-level auth failures for primary provider
+                    if "authentication failed" not in line.lower():
+                        continue
+                hits.append(
+                    EventHit(
+                        kind="auth",
+                        ts=ts_s,
+                        model=primary_model,
+                        provider=primary_provider,
+                        reason_bucket="auth",
+                        reason="authentication failed",
+                    )
+                )
+    return hits
+
+
+def summarize_hits(hits: list[EventHit]) -> dict[str, Any]:
+    by_kind: dict[str, int] = {}
+    by_reason: dict[str, int] = {}
+    for h in hits:
+        by_kind[h.kind] = by_kind.get(h.kind, 0) + 1
+        by_reason[h.reason_bucket] = by_reason.get(h.reason_bucket, 0) + 1
+    last = hits[-1] if hits else None
+    first = hits[0] if hits else None
+    timeoutish = by_kind.get("timeout", 0) + by_kind.get("stale_kill", 0)
+    fallbacks = by_kind.get("fallback", 0)
+    # Distinct fallback events are the strongest "primary failed a turn" signal
+    return {
+        "total_hits": len(hits),
+        "by_kind": by_kind,
+        "by_reason": by_reason,
+        "timeout_or_stale": timeoutish,
+        "fallback_count": fallbacks,
+        "auth_count": by_kind.get("auth", 0),
+        "first_hit_ts": first.ts if first else None,
+        "last_hit_ts": last.ts if last else None,
+        "last_fallback_to": (
+            {"model": last.to_model, "provider": last.to_provider}
+            if last and last.kind == "fallback"
+            else None
+        ),
+    }
+
+
+def decide_status(
+    selection: PrimarySelection,
+    summary: dict[str, Any],
+    *,
+    min_fallbacks: int = 3,
+    min_timeouts: int = 5,
+) -> dict[str, Any]:
+    """Classify overall health for the configured primary."""
+    if not selection.model:
+        return {
+            "status": "misconfigured",
+            "chronic": False,
+            "message": "model.default missing in config.yaml",
+            "recommend": "set_primary",
+        }
+    fb = summary.get("fallback_count", 0)
+    to = summary.get("timeout_or_stale", 0)
+    auth = summary.get("auth_count", 0)
+    timeout_reasons = summary.get("by_reason", {}).get("timeout", 0)
+
+    chronic = fb >= min_fallbacks or to >= min_timeouts
+    if auth >= 3 and fb >= 1:
+        chronic = True
+
+    if chronic and not selection.fallbacks:
+        return {
+            "status": "chronic_timeout_no_fallback",
+            "chronic": True,
+            "message": (
+                f"Primary {selection.model} via {selection.provider} is chronically failing "
+                f"(fallbacks={fb}, timeouts={to}) but fallback_providers is empty."
+            ),
+            "recommend": "add_fallback_or_fix_provider",
+        }
+    if chronic:
+        target = selection.fallbacks[0] if selection.fallbacks else {}
+        return {
+            "status": "chronic_timeout",
+            "chronic": True,
+            "message": (
+                f"Primary {selection.model} via {selection.provider} is hanging/timing out "
+                f"(fallbacks={fb}, timeouts={to}, auth={auth}, timeout_reasons={timeout_reasons}). "
+                f"Demote to {target.get('model')} via {target.get('provider')} to stop the 45–70s tax."
+            ),
+            "recommend": "demote_to_fallback",
+            "demote_target": target,
+        }
+    if fb or to:
+        return {
+            "status": "degraded",
+            "chronic": False,
+            "message": (
+                f"Some primary failures observed (fallbacks={fb}, timeouts={to}) "
+                f"but under chronic threshold (min_fallbacks={min_fallbacks}, min_timeouts={min_timeouts})."
+            ),
+            "recommend": "monitor",
+        }
+    return {
+        "status": "healthy",
+        "chronic": False,
+        "message": f"No primary timeout/fallback hits for {selection.model} via {selection.provider} in window.",
+        "recommend": "none",
+    }
+
+
+def _replace_model_keys(text: str, *, model: str | None, provider: str | None) -> str:
+    """Textual YAML edit under top-level model: preserving comments/order."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    in_model = False
+    model_indent = 0
+    seen_default = False
+    seen_provider = False
+    model_block_empty_insert_at: int | None = None
+
+    for i, line in enumerate(lines):
+        raw = line.rstrip("\n")
+        newline = "\n" if line.endswith("\n") else ""
+
+        if not in_model:
+            if re.match(r"^model:\s*(#.*)?$", raw):
+                in_model = True
+                model_indent = 2
+                out.append(line)
+                model_block_empty_insert_at = len(out)
+                continue
+            out.append(line)
+            continue
+
+        # leaving model section
+        if raw and not raw.startswith((" ", "\t")) and not raw.lstrip().startswith("#"):
+            # close model block — inject missing keys before leaving
+            inject: list[str] = []
+            if model is not None and not seen_default:
+                inject.append(f"{' ' * model_indent}default: {model}{newline or chr(10)}")
+            if provider is not None and not seen_provider:
+                inject.append(f"{' ' * model_indent}provider: {provider}{newline or chr(10)}")
+            if inject and model_block_empty_insert_at is not None:
+                # insert just after model:
+                for j, inj in enumerate(inject):
+                    out.insert(model_block_empty_insert_at + j, inj)
+            elif inject:
+                out.extend(inject)
+            in_model = False
+            out.append(line)
+            continue
+
+        stripped = raw.strip()
+        if stripped.startswith("#") or not stripped:
+            out.append(line)
+            continue
+
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent >= 1 and ":" in stripped:
+            key, _, _val = stripped.partition(":")
+            key = key.strip()
+            if key in ("default", "model") and model is not None:
+                # prefer renaming model: to default: for consistency
+                out.append(f"{' ' * indent}default: {model}{newline}")
+                seen_default = True
+                continue
+            if key == "provider" and provider is not None:
+                out.append(f"{' ' * indent}provider: {provider}{newline}")
+                seen_provider = True
+                continue
+        out.append(line)
+
+    if in_model:
+        inject = []
+        if model is not None and not seen_default:
+            inject.append(f"{' ' * model_indent}default: {model}\n")
+        if provider is not None and not seen_provider:
+            inject.append(f"{' ' * model_indent}provider: {provider}\n")
+        out.extend(inject)
+
+    # No model: section at all
+    joined = "".join(out)
+    if model is not None and not re.search(r"^model:\s*", joined, re.M):
+        block = ["model:\n"]
+        block.append(f"  default: {model}\n")
+        if provider is not None:
+            block.append(f"  provider: {provider}\n")
+        joined = joined.rstrip() + "\n\n" + "".join(block)
+    return joined
+
+
+def _hermes_config_set(key: str, value: str, *, hermes_home: Path) -> dict[str, Any]:
+    """Prefer official `hermes config set` so live gateway memory stays aligned."""
+    import shutil as _shutil
+    import subprocess
+
+    hermes_bin = _shutil.which("hermes")
+    if not hermes_bin:
+        return {"ok": False, "error": "hermes_not_on_path"}
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(hermes_home)
+    try:
+        proc = subprocess.run(
+            [hermes_bin, "config", "set", key, value],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"hermes_config_set_failed: {exc}"}
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    # hermes prints warnings to stdout; success marked with ✓ Set
+    ok = proc.returncode == 0 and ("✓ Set" in out or "Set " in out or f"{key} =" in out)
+    return {
+        "ok": ok,
+        "returncode": proc.returncode,
+        "output_tail": out[-400:],
+    }
+
+
+def pin_path(hermes_home: Path) -> Path:
+    return hermes_home / "state" / PIN_FILENAME
+
+
+def read_primary_pin(hermes_home: Path) -> dict[str, Any] | None:
+    """Load sticky desired primary pin (if any). Never raises."""
+    path = pin_path(hermes_home)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    model = data.get("desired_model") or data.get("model")
+    provider = data.get("desired_provider") or data.get("provider")
+    if not model or not provider:
+        return None
+    data = dict(data)
+    data["desired_model"] = str(model)
+    data["desired_provider"] = str(provider)
+    data["path"] = str(path)
+    return data
+
+
+def write_primary_pin(
+    hermes_home: Path,
+    *,
+    model: str,
+    provider: str,
+    reason: str,
+    backup: str | None = None,
+    tool: str = "provider-primary-health",
+) -> dict[str, Any]:
+    """Persist sticky pin so later runs can re-apply after gateway config rewrite."""
+    state_dir = hermes_home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = pin_path(hermes_home)
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).isoformat()
+    payload = {
+        "updated_at": now,
+        "desired_model": model,
+        "desired_provider": provider,
+        "reason": reason,
+        "note": (
+            "Live gateway may rewrite config.yaml from in-memory primary until natural "
+            "reload/restart outside supervised tree. Re-apply with: "
+            f"provider-primary-health --enforce-pin  (or --set-primary {model} "
+            f"--set-provider {provider} --force)"
+        ),
+        "tool": tool,
+        "backup": backup,
+        "verify_ok": True,
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    payload["path"] = str(path)
+    return payload
+
+
+def pin_drift(selection_model: str | None, selection_provider: str | None, pin: dict[str, Any] | None) -> bool:
+    if not pin:
+        return False
+    return not (
+        models_match(selection_model, pin.get("desired_model"))
+        and providers_match(selection_provider, pin.get("desired_provider"))
+    )
+
+
+def apply_primary(
+    hermes_home: Path,
+    *,
+    model: str,
+    provider: str,
+    dry_run: bool = False,
+    prefer_hermes_cli: bool = True,
+    write_pin: bool = True,
+    pin_reason: str | None = None,
+) -> dict[str, Any]:
+    cfg_path = hermes_home / "config.yaml"
+    if not cfg_path.is_file():
+        return {"ok": False, "error": f"missing config: {cfg_path}"}
+    original = cfg_path.read_text(encoding="utf-8")
+    updated = _replace_model_keys(original, model=model, provider=provider)
+    result: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "config_path": str(cfg_path),
+        "new_model": model,
+        "new_provider": provider,
+        "changed": updated != original,
+        "method": None,
+    }
+    if dry_run:
+        result["backup"] = None
+        result["method"] = "dry_run"
+        return result
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    backup = cfg_path.with_name(f"config.yaml.bak-provider-primary-health-{stamp}")
+    shutil.copy2(cfg_path, backup)
+    result["backup"] = str(backup)
+
+    method = "textual"
+    if prefer_hermes_cli:
+        m1 = _hermes_config_set("model.default", model, hermes_home=hermes_home)
+        m2 = _hermes_config_set("model.provider", provider, hermes_home=hermes_home)
+        result["hermes_cli"] = {"model.default": m1, "model.provider": m2}
+        if m1.get("ok") and m2.get("ok"):
+            method = "hermes_config_set"
+        else:
+            # fall back to textual rewrite
+            cfg_path.write_text(updated, encoding="utf-8")
+            method = "textual_after_cli_fail"
+    else:
+        cfg_path.write_text(updated, encoding="utf-8")
+
+    result["method"] = method
+    # If CLI path left stale values, force textual
+    sel = read_primary_selection(hermes_home)
+    if not (models_match(sel.model, model) and providers_match(sel.provider, provider)):
+        cfg_path.write_text(
+            _replace_model_keys(cfg_path.read_text(encoding="utf-8"), model=model, provider=provider),
+            encoding="utf-8",
+        )
+        result["method"] = "textual_verify_repair"
+        sel = read_primary_selection(hermes_home)
+
+    result["verified_model"] = sel.model
+    result["verified_provider"] = sel.provider
+    result["verify_ok"] = models_match(sel.model, model) and providers_match(sel.provider, provider)
+    result["changed"] = cfg_path.read_text(encoding="utf-8") != original
+    if write_pin and result.get("verify_ok"):
+        result["pin"] = write_primary_pin(
+            hermes_home,
+            model=model,
+            provider=provider,
+            reason=pin_reason or f"primary pinned to {model} via {provider}",
+            backup=result.get("backup"),
+        )
+    return result
+
+
+def audit(
+    hermes_home: Path,
+    *,
+    window_hours: float = 12.0,
+    min_fallbacks: int = 3,
+    min_timeouts: int = 5,
+    scan_log: bool = True,
+    now: datetime | None = None,
+    log_path: Path | None = None,
+) -> dict[str, Any]:
+    selection = read_primary_selection(hermes_home)
+    pin = read_primary_pin(hermes_home)
+    log = log_path or (hermes_home / "logs" / "gateway.error.log")
+    hits: list[EventHit] = []
+    if scan_log:
+        hits = scan_gateway_log(
+            log,
+            primary_model=selection.model,
+            primary_provider=selection.provider,
+            window_hours=window_hours,
+            now=now,
+        )
+    summary = summarize_hits(hits)
+    overall = decide_status(
+        selection, summary, min_fallbacks=min_fallbacks, min_timeouts=min_timeouts
+    )
+    drifted = pin_drift(selection.model, selection.provider, pin)
+    if drifted and pin and not overall.get("chronic"):
+        overall = {
+            "status": "pin_drift",
+            "chronic": False,
+            "message": (
+                f"Config primary {selection.model} via {selection.provider} drifted from "
+                f"sticky pin {pin.get('desired_model')} via {pin.get('desired_provider')}. "
+                "Gateway likely rewrote config from in-memory primary."
+            ),
+            "recommend": "enforce_pin",
+            "pin_target": {
+                "model": pin.get("desired_model"),
+                "provider": pin.get("desired_provider"),
+            },
+        }
+    elif drifted and pin and overall.get("chronic"):
+        overall = dict(overall)
+        overall["pin_drift"] = True
+        overall["recommend"] = "enforce_pin_or_demote"
+        overall["pin_target"] = {
+            "model": pin.get("desired_model"),
+            "provider": pin.get("desired_provider"),
+        }
+    # sample last few hits (no full line dumps)
+    sample = [asdict(h) for h in hits[-8:]]
+    return {
+        "checked_at": time.time(),
+        "version": __version__,
+        "hermes_home": str(hermes_home),
+        "selection": {
+            "model": selection.model,
+            "provider": selection.provider,
+            "fallbacks": selection.fallbacks,
+            "provider_timeouts": selection.provider_timeouts,
+            "config_path": selection.config_path,
+        },
+        "pin": (
+            {
+                "desired_model": pin.get("desired_model"),
+                "desired_provider": pin.get("desired_provider"),
+                "updated_at": pin.get("updated_at"),
+                "path": pin.get("path"),
+                "drift": drifted,
+            }
+            if pin
+            else None
+        ),
+        "window_hours": window_hours,
+        "log_path": str(log) if scan_log else None,
+        "log_exists": log.is_file() if scan_log else None,
+        "summary": summary,
+        "overall": overall,
+        "sample_hits": sample,
+        "secrets_redacted": True,
+        "thresholds": {
+            "min_fallbacks": min_fallbacks,
+            "min_timeouts": min_timeouts,
+        },
+    }
+
+
+def format_human(report: dict[str, Any]) -> str:
+    sel = report["selection"]
+    ov = report["overall"]
+    sm = report["summary"]
+    lines = [
+        f"provider-primary-health v{report.get('version', __version__)}",
+        f"primary: {sel.get('model')} via {sel.get('provider')}",
+        f"fallbacks configured: {len(sel.get('fallbacks') or [])}",
+    ]
+    for i, fb in enumerate(sel.get("fallbacks") or []):
+        lines.append(f"  [{i}] {fb.get('model')} via {fb.get('provider')}")
+    pin = report.get("pin")
+    if pin:
+        lines.append(
+            f"pin: {pin.get('desired_model')} via {pin.get('desired_provider')} "
+            f"drift={pin.get('drift')} updated={pin.get('updated_at')}"
+        )
+    if sel.get("provider_timeouts"):
+        lines.append(f"provider timeouts: {sel['provider_timeouts']}")
+    lines.append(
+        f"window={report.get('window_hours')}h hits={sm.get('total_hits')} "
+        f"fallback={sm.get('fallback_count')} timeout/stale={sm.get('timeout_or_stale')} "
+        f"auth={sm.get('auth_count')}"
+    )
+    if sm.get("last_hit_ts"):
+        lines.append(f"last_hit: {sm['last_hit_ts']}")
+    if sm.get("last_fallback_to"):
+        lines.append(f"last_fallback_to: {sm['last_fallback_to']}")
+    lines.append(f"status: {ov.get('status')}  chronic={ov.get('chronic')}")
+    lines.append(f"message: {ov.get('message')}")
+    lines.append(f"recommend: {ov.get('recommend')}")
+    if "action" in report:
+        lines.append(f"action: {report['action']}")
+    return "\n".join(lines)
+
+
+def exit_code_for(report: dict[str, Any]) -> int:
+    st = (report.get("overall") or {}).get("status")
+    if st in ("misconfigured", "chronic_timeout_no_fallback"):
+        return 2
+    if st == "chronic_timeout":
+        # after successful demote, caller may override status
+        if report.get("action", {}).get("verify_ok"):
+            return 0
+        return 1
+    if st == "pin_drift":
+        if report.get("action", {}).get("verify_ok"):
+            return 0
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="provider-primary-health",
+        description="Audit/demote hanging Hermes primary models from gateway timeout spam.",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--hermes-home", default=None, help="HERMES_HOME (default ~/.hermes)")
+    p.add_argument("--window-hours", type=float, default=12.0)
+    p.add_argument("--min-fallbacks", type=int, default=3)
+    p.add_argument("--min-timeouts", type=int, default=5)
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON")
+    p.add_argument("--no-log-scan", action="store_true")
+    p.add_argument(
+        "--demote-to-fallback",
+        action="store_true",
+        help="If chronic (or --force), set model.default/provider to first fallback_providers entry.",
+    )
+    p.add_argument(
+        "--enforce-pin",
+        action="store_true",
+        help="If PROVIDER_PRIMARY_PIN.json drifts from config, re-apply the sticky pin.",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow demote/set even when not chronic.",
+    )
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--set-primary", default=None, metavar="MODEL")
+    p.add_argument("--set-provider", default=None, metavar="PROVIDER")
+    p.add_argument("--log-path", default=None, help="Override gateway.error.log path")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    home = expand_path(args.hermes_home) if args.hermes_home else default_hermes_home()
+    log_path = expand_path(args.log_path) if args.log_path else None
+    report = audit(
+        home,
+        window_hours=args.window_hours,
+        min_fallbacks=args.min_fallbacks,
+        min_timeouts=args.min_timeouts,
+        scan_log=not args.no_log_scan,
+        log_path=log_path,
+    )
+
+    action: dict[str, Any] | None = None
+    if args.set_primary or args.set_provider:
+        sel = report["selection"]
+        model = args.set_primary or sel.get("model")
+        provider = args.set_provider or sel.get("provider")
+        if not model or not provider:
+            report["overall"] = {
+                "status": "misconfigured",
+                "chronic": False,
+                "message": "--set-primary requires model and provider (use both flags or existing config)",
+                "recommend": "set_primary",
+            }
+        else:
+            action = apply_primary(
+                home,
+                model=model,
+                provider=provider,
+                dry_run=args.dry_run,
+                pin_reason=f"explicit set-primary {model} via {provider}",
+            )
+            report["action"] = action
+            if action.get("verify_ok") or args.dry_run:
+                report["overall"] = {
+                    "status": "ok_after_set",
+                    "chronic": False,
+                    "message": f"Primary set to {model} via {provider}"
+                    + (" (dry-run)" if args.dry_run else ""),
+                    "recommend": "reload_gateway_naturally",
+                }
+    elif args.enforce_pin:
+        pin = report.get("pin") or read_primary_pin(home)
+        if not pin:
+            report["overall"] = {
+                "status": "misconfigured",
+                "chronic": False,
+                "message": "No PROVIDER_PRIMARY_PIN.json found under hermes state/.",
+                "recommend": "demote_or_set_primary_first",
+            }
+        elif not pin.get("drift") and not args.force:
+            report.setdefault("action", {})["skipped"] = "pin_already_matches"
+            report["overall"] = {
+                "status": "healthy",
+                "chronic": False,
+                "message": (
+                    f"Pin already matches config ({pin.get('desired_model')} via "
+                    f"{pin.get('desired_provider')})."
+                ),
+                "recommend": "none",
+            }
+        else:
+            model = pin["desired_model"]
+            provider = pin["desired_provider"]
+            action = apply_primary(
+                home,
+                model=model,
+                provider=provider,
+                dry_run=args.dry_run,
+                pin_reason=pin.get("reason") or f"enforce sticky pin {model} via {provider}",
+            )
+            report["action"] = action
+            if action.get("verify_ok") or args.dry_run:
+                report["overall"] = {
+                    "status": "ok_after_enforce_pin",
+                    "chronic": False,
+                    "message": (
+                        f"Enforced sticky pin → {model} via {provider}"
+                        + (" (dry-run)" if args.dry_run else "")
+                        + ". Gateway must naturally reload config (do not restart from supervised tree)."
+                    ),
+                    "recommend": "reload_gateway_naturally",
+                    "pin_target": {"model": model, "provider": provider},
+                }
+    elif args.demote_to_fallback:
+        chronic = (report.get("overall") or {}).get("chronic")
+        if not chronic and not args.force:
+            report.setdefault("action", {})["skipped"] = "not_chronic_use_--force"
+        else:
+            fbs = report["selection"].get("fallbacks") or []
+            if not fbs:
+                report["overall"] = {
+                    "status": "chronic_timeout_no_fallback",
+                    "chronic": True,
+                    "message": "No fallback_providers to demote to.",
+                    "recommend": "add_fallback_or_fix_provider",
+                }
+            else:
+                target = fbs[0]
+                model = target.get("model")
+                provider = target.get("provider")
+                if not model or not provider:
+                    report["overall"] = {
+                        "status": "misconfigured",
+                        "chronic": True,
+                        "message": f"First fallback incomplete: {target}",
+                        "recommend": "fix_fallback_providers",
+                    }
+                else:
+                    action = apply_primary(
+                        home,
+                        model=model,
+                        provider=provider,
+                        dry_run=args.dry_run,
+                        pin_reason=(
+                            f"chronic_timeout demote from "
+                            f"{report['selection'].get('model')} via "
+                            f"{report['selection'].get('provider')}"
+                        ),
+                    )
+                    report["action"] = action
+                    if action.get("ok") and (action.get("verify_ok") or args.dry_run):
+                        report["overall"] = {
+                            "status": "ok_after_demote",
+                            "chronic": False,
+                            "message": (
+                                f"Demoted primary → {model} via {provider}"
+                                + (" (dry-run)" if args.dry_run else "")
+                                + ". Gateway must naturally reload config (do not restart from supervised tree)."
+                            ),
+                            "recommend": "reload_gateway_naturally",
+                            "demote_target": target,
+                        }
+
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(format_human(report))
+        if action:
+            print(
+                f"changed={action.get('changed')} backup={action.get('backup')} "
+                f"verify_ok={action.get('verify_ok')} dry_run={action.get('dry_run')}"
+            )
+
+    return exit_code_for(report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

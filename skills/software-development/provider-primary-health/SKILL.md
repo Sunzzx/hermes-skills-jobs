@@ -56,3 +56,9 @@ Exit codes: `0` healthy / ok after demote / under threshold; `1` chronic_timeout
 
 ## Verification
 Run `python3 -m pytest -q tests/test_provider_primary_health.py`. On a live host, confirm `chronic_timeout` matches recent `Model fallback` lines for `model.default` in `gateway.error.log`.
+
+## Sticky pin (v0.2)
+
+- Successful `--demote-to-fallback` / `--set-primary` writes `~/.hermes/state/PROVIDER_PRIMARY_PIN.json`.
+- `--enforce-pin` re-applies the pin when the live gateway rewrites `config.yaml` back to a hanging primary.
+- Audit status `pin_drift` means config diverged from the sticky pin.

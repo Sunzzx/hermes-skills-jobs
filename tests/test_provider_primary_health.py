@@ -189,3 +189,58 @@ def test_replace_preserves_surrounding(tmp_path: Path):
     assert "provider: xai-oauth" in updated
     assert "fallback_providers:" in updated
     assert "request_timeout_seconds: 45" in updated
+
+
+def test_write_and_read_primary_pin(tmp_path: Path):
+    home = _write_home(tmp_path / "hermes")
+    pin = module["write_primary_pin"](
+        home,
+        model="grok-composer-2.5-fast",
+        provider="xai-oauth",
+        reason="unit-test pin",
+        backup=None,
+    )
+    assert pin["desired_model"] == "grok-composer-2.5-fast"
+    assert (home / "state" / "PROVIDER_PRIMARY_PIN.json").is_file()
+    loaded = module["read_primary_pin"](home)
+    assert loaded is not None
+    assert loaded["desired_provider"] == "xai-oauth"
+
+
+def test_pin_drift_and_enforce(tmp_path: Path):
+    home = _write_home(
+        tmp_path / "hermes",
+        model="gemini-4-hydrogen-medium",
+        provider="antigravity-oauth",
+        log_lines=["2026-12-04 10:00:00,000 INFO ok"],
+    )
+    module["write_primary_pin"](
+        home,
+        model="grok-composer-2.5-fast",
+        provider="xai-oauth",
+        reason="sticky",
+    )
+    report = module["audit"](
+        hermes_home=home,
+        window_hours=12.0,
+        now=datetime(2026, 12, 4, 23, 0, 0),
+    )
+    assert report["pin"]["drift"] is True
+    assert report["overall"]["status"] == "pin_drift"
+    assert report["overall"]["recommend"] == "enforce_pin"
+    action = module["apply_primary"](
+        home,
+        model="grok-composer-2.5-fast",
+        provider="xai-oauth",
+        dry_run=False,
+        prefer_hermes_cli=False,
+        pin_reason="enforce unit",
+    )
+    assert action["verify_ok"] is True
+    assert action.get("pin")
+    sel = module["read_primary_selection"](home)
+    assert sel.model == "grok-composer-2.5-fast"
+    assert sel.provider == "xai-oauth"
+    report2 = module["audit"](hermes_home=home, scan_log=False)
+    assert report2["pin"]["drift"] is False
+    assert module["exit_code_for"]({"overall": {"status": "pin_drift"}, "action": {"verify_ok": True}}) == 0

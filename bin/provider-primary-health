@@ -29,7 +29,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+PIN_FILENAME = "PROVIDER_PRIMARY_PIN.json"
 
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 # "Model fallback: MODEL via PROVIDER could not respond (REASON); using MODEL via PROVIDER."
@@ -583,6 +585,75 @@ def _hermes_config_set(key: str, value: str, *, hermes_home: Path) -> dict[str, 
     }
 
 
+def pin_path(hermes_home: Path) -> Path:
+    return hermes_home / "state" / PIN_FILENAME
+
+
+def read_primary_pin(hermes_home: Path) -> dict[str, Any] | None:
+    """Load sticky desired primary pin (if any). Never raises."""
+    path = pin_path(hermes_home)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    model = data.get("desired_model") or data.get("model")
+    provider = data.get("desired_provider") or data.get("provider")
+    if not model or not provider:
+        return None
+    data = dict(data)
+    data["desired_model"] = str(model)
+    data["desired_provider"] = str(provider)
+    data["path"] = str(path)
+    return data
+
+
+def write_primary_pin(
+    hermes_home: Path,
+    *,
+    model: str,
+    provider: str,
+    reason: str,
+    backup: str | None = None,
+    tool: str = "provider-primary-health",
+) -> dict[str, Any]:
+    """Persist sticky pin so later runs can re-apply after gateway config rewrite."""
+    state_dir = hermes_home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = pin_path(hermes_home)
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).isoformat()
+    payload = {
+        "updated_at": now,
+        "desired_model": model,
+        "desired_provider": provider,
+        "reason": reason,
+        "note": (
+            "Live gateway may rewrite config.yaml from in-memory primary until natural "
+            "reload/restart outside supervised tree. Re-apply with: "
+            f"provider-primary-health --enforce-pin  (or --set-primary {model} "
+            f"--set-provider {provider} --force)"
+        ),
+        "tool": tool,
+        "backup": backup,
+        "verify_ok": True,
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    payload["path"] = str(path)
+    return payload
+
+
+def pin_drift(selection_model: str | None, selection_provider: str | None, pin: dict[str, Any] | None) -> bool:
+    if not pin:
+        return False
+    return not (
+        models_match(selection_model, pin.get("desired_model"))
+        and providers_match(selection_provider, pin.get("desired_provider"))
+    )
+
+
 def apply_primary(
     hermes_home: Path,
     *,
@@ -590,6 +661,8 @@ def apply_primary(
     provider: str,
     dry_run: bool = False,
     prefer_hermes_cli: bool = True,
+    write_pin: bool = True,
+    pin_reason: str | None = None,
 ) -> dict[str, Any]:
     cfg_path = hermes_home / "config.yaml"
     if not cfg_path.is_file():
@@ -643,6 +716,14 @@ def apply_primary(
     result["verified_provider"] = sel.provider
     result["verify_ok"] = models_match(sel.model, model) and providers_match(sel.provider, provider)
     result["changed"] = cfg_path.read_text(encoding="utf-8") != original
+    if write_pin and result.get("verify_ok"):
+        result["pin"] = write_primary_pin(
+            hermes_home,
+            model=model,
+            provider=provider,
+            reason=pin_reason or f"primary pinned to {model} via {provider}",
+            backup=result.get("backup"),
+        )
     return result
 
 
@@ -657,6 +738,7 @@ def audit(
     log_path: Path | None = None,
 ) -> dict[str, Any]:
     selection = read_primary_selection(hermes_home)
+    pin = read_primary_pin(hermes_home)
     log = log_path or (hermes_home / "logs" / "gateway.error.log")
     hits: list[EventHit] = []
     if scan_log:
@@ -671,6 +753,30 @@ def audit(
     overall = decide_status(
         selection, summary, min_fallbacks=min_fallbacks, min_timeouts=min_timeouts
     )
+    drifted = pin_drift(selection.model, selection.provider, pin)
+    if drifted and pin and not overall.get("chronic"):
+        overall = {
+            "status": "pin_drift",
+            "chronic": False,
+            "message": (
+                f"Config primary {selection.model} via {selection.provider} drifted from "
+                f"sticky pin {pin.get('desired_model')} via {pin.get('desired_provider')}. "
+                "Gateway likely rewrote config from in-memory primary."
+            ),
+            "recommend": "enforce_pin",
+            "pin_target": {
+                "model": pin.get("desired_model"),
+                "provider": pin.get("desired_provider"),
+            },
+        }
+    elif drifted and pin and overall.get("chronic"):
+        overall = dict(overall)
+        overall["pin_drift"] = True
+        overall["recommend"] = "enforce_pin_or_demote"
+        overall["pin_target"] = {
+            "model": pin.get("desired_model"),
+            "provider": pin.get("desired_provider"),
+        }
     # sample last few hits (no full line dumps)
     sample = [asdict(h) for h in hits[-8:]]
     return {
@@ -684,6 +790,17 @@ def audit(
             "provider_timeouts": selection.provider_timeouts,
             "config_path": selection.config_path,
         },
+        "pin": (
+            {
+                "desired_model": pin.get("desired_model"),
+                "desired_provider": pin.get("desired_provider"),
+                "updated_at": pin.get("updated_at"),
+                "path": pin.get("path"),
+                "drift": drifted,
+            }
+            if pin
+            else None
+        ),
         "window_hours": window_hours,
         "log_path": str(log) if scan_log else None,
         "log_exists": log.is_file() if scan_log else None,
@@ -709,6 +826,12 @@ def format_human(report: dict[str, Any]) -> str:
     ]
     for i, fb in enumerate(sel.get("fallbacks") or []):
         lines.append(f"  [{i}] {fb.get('model')} via {fb.get('provider')}")
+    pin = report.get("pin")
+    if pin:
+        lines.append(
+            f"pin: {pin.get('desired_model')} via {pin.get('desired_provider')} "
+            f"drift={pin.get('drift')} updated={pin.get('updated_at')}"
+        )
     if sel.get("provider_timeouts"):
         lines.append(f"provider timeouts: {sel['provider_timeouts']}")
     lines.append(
@@ -737,6 +860,10 @@ def exit_code_for(report: dict[str, Any]) -> int:
         if report.get("action", {}).get("verify_ok"):
             return 0
         return 1
+    if st == "pin_drift":
+        if report.get("action", {}).get("verify_ok"):
+            return 0
+        return 1
     return 0
 
 
@@ -756,6 +883,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--demote-to-fallback",
         action="store_true",
         help="If chronic (or --force), set model.default/provider to first fallback_providers entry.",
+    )
+    p.add_argument(
+        "--enforce-pin",
+        action="store_true",
+        help="If PROVIDER_PRIMARY_PIN.json drifts from config, re-apply the sticky pin.",
     )
     p.add_argument(
         "--force",
@@ -796,7 +928,11 @@ def main(argv: list[str] | None = None) -> int:
             }
         else:
             action = apply_primary(
-                home, model=model, provider=provider, dry_run=args.dry_run
+                home,
+                model=model,
+                provider=provider,
+                dry_run=args.dry_run,
+                pin_reason=f"explicit set-primary {model} via {provider}",
             )
             report["action"] = action
             if action.get("verify_ok") or args.dry_run:
@@ -806,6 +942,49 @@ def main(argv: list[str] | None = None) -> int:
                     "message": f"Primary set to {model} via {provider}"
                     + (" (dry-run)" if args.dry_run else ""),
                     "recommend": "reload_gateway_naturally",
+                }
+    elif args.enforce_pin:
+        pin = report.get("pin") or read_primary_pin(home)
+        if not pin:
+            report["overall"] = {
+                "status": "misconfigured",
+                "chronic": False,
+                "message": "No PROVIDER_PRIMARY_PIN.json found under hermes state/.",
+                "recommend": "demote_or_set_primary_first",
+            }
+        elif not pin.get("drift") and not args.force:
+            report.setdefault("action", {})["skipped"] = "pin_already_matches"
+            report["overall"] = {
+                "status": "healthy",
+                "chronic": False,
+                "message": (
+                    f"Pin already matches config ({pin.get('desired_model')} via "
+                    f"{pin.get('desired_provider')})."
+                ),
+                "recommend": "none",
+            }
+        else:
+            model = pin["desired_model"]
+            provider = pin["desired_provider"]
+            action = apply_primary(
+                home,
+                model=model,
+                provider=provider,
+                dry_run=args.dry_run,
+                pin_reason=pin.get("reason") or f"enforce sticky pin {model} via {provider}",
+            )
+            report["action"] = action
+            if action.get("verify_ok") or args.dry_run:
+                report["overall"] = {
+                    "status": "ok_after_enforce_pin",
+                    "chronic": False,
+                    "message": (
+                        f"Enforced sticky pin → {model} via {provider}"
+                        + (" (dry-run)" if args.dry_run else "")
+                        + ". Gateway must naturally reload config (do not restart from supervised tree)."
+                    ),
+                    "recommend": "reload_gateway_naturally",
+                    "pin_target": {"model": model, "provider": provider},
                 }
     elif args.demote_to_fallback:
         chronic = (report.get("overall") or {}).get("chronic")
@@ -833,7 +1012,15 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 else:
                     action = apply_primary(
-                        home, model=model, provider=provider, dry_run=args.dry_run
+                        home,
+                        model=model,
+                        provider=provider,
+                        dry_run=args.dry_run,
+                        pin_reason=(
+                            f"chronic_timeout demote from "
+                            f"{report['selection'].get('model')} via "
+                            f"{report['selection'].get('provider')}"
+                        ),
                     )
                     report["action"] = action
                     if action.get("ok") and (action.get("verify_ok") or args.dry_run):
