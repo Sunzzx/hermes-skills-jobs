@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 TOKEN_SUFFIX = ".json"
 CLIENT_SUFFIX = ".client.json"
@@ -438,7 +438,162 @@ def clear_stale_locks(
     return actions
 
 
-def format_text(report: dict[str, Any], lock_actions: list[dict[str, Any]] | None = None) -> str:
+def _mcp_server_block_bounds(lines: list[str], server: str) -> tuple[int, int] | None:
+    """Return [start, end) line indices for mcp_servers.<server> block."""
+    try:
+        root = next(i for i, line in enumerate(lines) if line.startswith("mcp_servers:"))
+    except StopIteration:
+        return None
+    header = f"  {server}:"
+    start = None
+    for i in range(root + 1, len(lines)):
+        line = lines[i]
+        if line and not line.startswith(" ") and not line.startswith("\t") and not line.startswith("#"):
+            break
+        if line.rstrip("\n") == header or line.rstrip("\n").startswith(header + " "):
+            start = i
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        line = lines[j]
+        if line and not line.startswith(" ") and not line.startswith("\t") and not line.startswith("#"):
+            end = j
+            break
+        # next sibling under mcp_servers is indent-2 key ending with :
+        stripped = line.rstrip("\n")
+        if stripped.startswith("  ") and not stripped.startswith("   ") and stripped.endswith(":") and " " not in stripped.strip()[:-1]:
+            # sibling server name like "  github:"
+            if stripped != header:
+                end = j
+                break
+    return start, end
+
+
+def park_needs_login_servers(
+    report: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    also_refreshable: bool = False,
+    names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Set mcp_servers.<name>.enabled=false for OAuth gaps that spam non-interactive gateway.
+
+    Surgical line edit preserves surrounding YAML/comments. Creates a timestamped .bak
+    beside config.yaml before writing. Never prints secrets.
+    """
+    cfg_path = Path(report["config_path"])
+    summary = report.get("summary") or {}
+    targets: list[str] = []
+    if names:
+        targets = [n for n in names if n]
+    else:
+        targets.extend(summary.get("needs_login") or [])
+        if also_refreshable:
+            targets.extend(summary.get("refreshable") or [])
+    # de-dupe preserve order
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in targets:
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+
+    result: dict[str, Any] = {
+        "config_path": str(cfg_path),
+        "dry_run": dry_run,
+        "requested": ordered,
+        "parked": [],
+        "already_disabled": [],
+        "missing": [],
+        "backup_path": None,
+        "written": False,
+        "error": None,
+    }
+    if not ordered:
+        return result
+    if not cfg_path.exists():
+        result["error"] = f"missing config: {cfg_path}"
+        return result
+
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        result["error"] = str(exc)
+        return result
+
+    lines = text.splitlines(keepends=True)
+    # Normalize to always have newline-terminated lines for rewrite
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] = lines[-1] + "\n"
+
+    changed = False
+    for name in ordered:
+        bounds = _mcp_server_block_bounds(lines, name)
+        if bounds is None:
+            result["missing"].append(name)
+            continue
+        start, end = bounds
+        block = lines[start:end]
+        enabled_idx = None
+        enabled_true = False
+        for bi, bline in enumerate(block):
+            stripped = bline.strip()
+            if stripped.startswith("enabled:"):
+                enabled_idx = bi
+                val = stripped.split(":", 1)[1].strip().lower()
+                enabled_true = val in {"true", "yes", "1", "on"}
+                break
+        if enabled_idx is not None and not enabled_true:
+            result["already_disabled"].append(name)
+            continue
+        if enabled_idx is None:
+            # Insert enabled: false immediately after the server header line
+            indent = "    "
+            insert_at = start + 1
+            lines.insert(insert_at, f"{indent}enabled: false\n")
+            # shift end for subsequent servers is automatic since we mutate lines
+            changed = True
+            result["parked"].append(name)
+        else:
+            abs_i = start + enabled_idx
+            old = lines[abs_i]
+            # preserve indentation of the enabled key
+            indent = old[: len(old) - len(old.lstrip(" \t"))]
+            lines[abs_i] = f"{indent}enabled: false\n"
+            if old != lines[abs_i]:
+                changed = True
+            result["parked"].append(name)
+
+    if not changed:
+        return result
+
+    new_text = "".join(lines)
+    if dry_run:
+        result["written"] = False
+        return result
+
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%dT%H%M%S")
+    backup = cfg_path.with_name(f"{cfg_path.name}.bak-mcp-oauth-park-{stamp}")
+    try:
+        backup.write_text(text, encoding="utf-8")
+        cfg_path.write_text(new_text, encoding="utf-8")
+        result["backup_path"] = str(backup)
+        result["written"] = True
+    except OSError as exc:
+        result["error"] = str(exc)
+        result["written"] = False
+    return result
+
+
+def format_text(
+    report: dict[str, Any],
+    lock_actions: list[dict[str, Any]] | None = None,
+    park_result: dict[str, Any] | None = None,
+) -> str:
     lines: list[str] = []
     summary = report["summary"]
     lines.append(
@@ -487,6 +642,28 @@ def format_text(report: dict[str, Any], lock_actions: list[dict[str, Any]] | Non
         for action in lock_actions:
             state = "removed" if action.get("removed") else ("would_remove" if action.get("dry_run") else "kept")
             lines.append(f"  {state}: {action['path']}")
+    if park_result is not None:
+        lines.append("")
+        mode = "dry-run park" if park_result.get("dry_run") else "park"
+        lines.append(
+            f"{mode}: requested={len(park_result.get('requested') or [])} "
+            f"parked={len(park_result.get('parked') or [])} "
+            f"written={park_result.get('written')}"
+        )
+        if park_result.get("backup_path"):
+            lines.append(f"  backup: {park_result['backup_path']}")
+        for name in park_result.get("parked") or []:
+            lines.append(f"  parked: {name}")
+        for name in park_result.get("already_disabled") or []:
+            lines.append(f"  already_disabled: {name}")
+        for name in park_result.get("missing") or []:
+            lines.append(f"  missing: {name}")
+        if park_result.get("error"):
+            lines.append(f"  error: {park_result['error']}")
+        lines.append(
+            "  note: gateway must reload config (natural restart) before parked "
+            "servers stop probing; do not restart gateway from supervised tree."
+        )
     return "\n".join(lines)
 
 
@@ -504,9 +681,28 @@ def main(argv: list[str] | None = None) -> int:
         help="Delete empty or >1h-old *.json.refresh.lock files",
     )
     parser.add_argument(
+        "--park-needs-login",
+        action="store_true",
+        help=(
+            "Set enabled:false on OAuth servers classified needs_login "
+            "(stops non-interactive gateway OAuth spam). Creates config.yaml.bak-mcp-oauth-park-*."
+        ),
+    )
+    parser.add_argument(
+        "--also-park-refreshable",
+        action="store_true",
+        help="With --park-needs-login, also park refreshable OAuth servers (e.g. dead refresh tokens).",
+    )
+    parser.add_argument(
+        "--park-name",
+        action="append",
+        default=[],
+        help="With --park-needs-login, park only these server names (repeatable).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="With --clear-stale-locks, report only",
+        help="With --clear-stale-locks / --park-needs-login, report only",
     )
     args = parser.parse_args(argv)
 
@@ -521,13 +717,36 @@ def main(argv: list[str] | None = None) -> int:
         lock_actions = clear_stale_locks(report, dry_run=args.dry_run)
         report["lock_actions"] = lock_actions
 
+    park_result: dict[str, Any] | None = None
+    if args.park_needs_login:
+        park_result = park_needs_login_servers(
+            report,
+            dry_run=args.dry_run,
+            also_refreshable=args.also_park_refreshable,
+            names=args.park_name or None,
+        )
+        report["park_result"] = park_result
+        # Re-audit after a real write so JSON/text reflect disabled status.
+        if park_result.get("written") and not args.dry_run:
+            report = audit(
+                hermes_home=args.hermes_home,
+                config_path=args.config,
+                token_dir=args.token_dir,
+                skew_seconds=args.skew_seconds,
+            )
+            report["park_result"] = park_result
+            if lock_actions is not None:
+                report["lock_actions"] = lock_actions
+
     if args.json:
         # Ensure no accidental secret fields.
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(format_text(report, lock_actions))
+        print(format_text(report, lock_actions, park_result))
 
     needs = report["summary"]["needs_login"]
+    if park_result and park_result.get("error"):
+        return 2
     return 1 if needs else 0
 
 

@@ -157,3 +157,92 @@ def test_main_json_exit_code(tmp_path: Path, capsys=None):
     _write_tokens(tokens, "canva", client=True)
     code = module["main"](["--hermes-home", str(home), "--json"])
     assert code == 1
+
+
+def test_park_needs_login_flips_enabled(tmp_path: Path):
+    home = tmp_path / "hermes"
+    tokens = home / "mcp-tokens"
+    _write_config(
+        home,
+        {
+            "canva": {"url": "https://mcp.canva.com/mcp", "auth": "oauth", "enabled": True},
+            "github": {"command": "npx", "enabled": True},
+            "supabase": {"url": "https://mcp.supabase.com/mcp", "auth": "oauth", "enabled": True},
+        },
+    )
+    _write_tokens(tokens, "canva", client=True)
+    _write_tokens(
+        tokens,
+        "supabase",
+        {
+            "access_token": "sbp_live_xxx",
+            "refresh_token": "r1",
+            "expires_at": time.time() + 9999,
+            "token_type": "Bearer",
+        },
+    )
+    report = module["audit"](hermes_home=home)
+    assert report["summary"]["needs_login"] == ["canva"]
+    result = module["park_needs_login_servers"](report, dry_run=False)
+    assert result["written"] is True
+    assert result["parked"] == ["canva"]
+    assert result["backup_path"]
+    assert Path(result["backup_path"]).exists()
+    # github and supabase untouched
+    text = (home / "config.yaml").read_text(encoding="utf-8")
+    assert "  canva:\n    url: https://mcp.canva.com/mcp\n    auth: oauth\n    enabled: false\n" in text
+    assert "  github:\n    command: npx\n    enabled: true\n" in text
+    reaudit = module["audit"](hermes_home=home)
+    assert reaudit["summary"]["needs_login"] == []
+    by_name = {s["name"]: s for s in reaudit["servers"]}
+    assert by_name["canva"]["status"] == "disabled"
+    assert by_name["supabase"]["status"] == "ready"
+
+
+def test_park_dry_run_no_write(tmp_path: Path):
+    home = tmp_path / "hermes"
+    tokens = home / "mcp-tokens"
+    _write_config(
+        home,
+        {"canva": {"url": "https://mcp.canva.com/mcp", "auth": "oauth", "enabled": True}},
+    )
+    _write_tokens(tokens, "canva", client=True)
+    before = (home / "config.yaml").read_text(encoding="utf-8")
+    report = module["audit"](hermes_home=home)
+    result = module["park_needs_login_servers"](report, dry_run=True)
+    assert result["parked"] == ["canva"]
+    assert result["written"] is False
+    assert (home / "config.yaml").read_text(encoding="utf-8") == before
+
+
+def test_park_also_refreshable_and_named(tmp_path: Path):
+    home = tmp_path / "hermes"
+    tokens = home / "mcp-tokens"
+    now = 1_700_000_000.0
+    _write_config(
+        home,
+        {
+            "canva": {"url": "https://mcp.canva.com/mcp", "auth": "oauth", "enabled": True},
+            "vercel": {"url": "https://mcp.vercel.com", "auth": "oauth", "enabled": True},
+        },
+    )
+    _write_tokens(tokens, "canva", client=True)
+    _write_tokens(
+        tokens,
+        "vercel",
+        {
+            "access_token": "old",
+            "refresh_token": "r",
+            "expires_at": now - 100,
+            "token_type": "Bearer",
+        },
+    )
+    report = module["audit"](hermes_home=home, now=now, skew_seconds=0)
+    result = module["park_needs_login_servers"](
+        report, dry_run=False, also_refreshable=True
+    )
+    assert set(result["parked"]) == {"canva", "vercel"}
+    text = (home / "config.yaml").read_text(encoding="utf-8")
+    assert "  canva:\n    url: https://mcp.canva.com/mcp\n    auth: oauth\n    enabled: false\n" in text
+    assert "enabled: false" in text.split("vercel:")[1].split("canva:")[0] if "canva:" in text.split("vercel:")[1] else "enabled: false" in text.split("vercel:")[1]
+
